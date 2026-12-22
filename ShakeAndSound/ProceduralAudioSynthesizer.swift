@@ -129,6 +129,8 @@ nonisolated public enum WAVCodecError: Error, LocalizedError, Equatable, Sendabl
     case unsupportedBitsPerSample(UInt16)
     case missingDataChunk
     case truncatedDataChunk
+    case partialFrame
+    case audioBufferTooLarge
 
     public var errorDescription: String? {
         switch self {
@@ -152,6 +154,10 @@ nonisolated public enum WAVCodecError: Error, LocalizedError, Equatable, Sendabl
             return "Missing WAV data chunk."
         case .truncatedDataChunk:
             return "WAV data chunk size exceeds available container bytes."
+        case .partialFrame:
+            return "Interleaved sample count must be a whole multiple of the channel count."
+        case .audioBufferTooLarge:
+            return "Audio buffer exceeds the 4 GiB RIFF data chunk limit."
         }
     }
 }
@@ -253,7 +259,7 @@ nonisolated public enum ProceduralAudioSynthesizer {
     ) -> [Float] {
         guard !magnitudesMg.isEmpty,
               sampleIntervalSeconds.isFinite, sampleIntervalSeconds >= 0.001,
-              audioSampleRate.isFinite, audioSampleRate >= 8_000.0 else {
+              audioSampleRate.isFinite, audioSampleRate >= 8_000.0, audioSampleRate <= 384_000.0 else {
             return []
         }
 
@@ -308,10 +314,11 @@ nonisolated public enum ProceduralAudioSynthesizer {
         sampleRate: Double = 48_000.0
     ) -> AcousticSignalAnalysis {
         let bandCount = 16
-        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0.0 else {
+        let isSampleRateValid = sampleRate.isFinite && sampleRate > 0.0 && sampleRate <= 384_000.0
+        guard !samples.isEmpty, isSampleRateValid else {
             return AcousticSignalAnalysis(
                 frameLength: 0,
-                sampleRate: sampleRate.isFinite && sampleRate > 0 ? sampleRate : 0.0,
+                sampleRate: isSampleRateValid ? sampleRate : 0.0,
                 rmsPower: 0.0,
                 decibelsFS: -60.0,
                 normalizedLevel: 0.0,
@@ -410,7 +417,7 @@ nonisolated public enum ProceduralAudioSynthesizer {
         frameLength: Int,
         sampleRate: Double
     ) -> Float {
-        guard frameLength >= 512, sampleRate.isFinite, sampleRate > 0 else { return 0.0 }
+        guard frameLength >= 512, sampleRate.isFinite, sampleRate > 0, sampleRate <= 384_000.0 else { return 0.0 }
 
         let minFreq: Double = 65.0
         let maxFreq: Double = 1_000.0
@@ -505,6 +512,12 @@ nonisolated public enum WAVCodec {
         guard !samples.isEmpty else {
             throw WAVCodecError.emptyAudioBuffer
         }
+        guard samples.count % channels == 0 else {
+            throw WAVCodecError.partialFrame
+        }
+        guard samples.count <= (Int(UInt32.max) - 36) / 2 else {
+            throw WAVCodecError.audioBufferTooLarge
+        }
 
         let bitsPerSample: UInt16 = 16
         let bytesPerSample = Int(bitsPerSample / 8)
@@ -523,10 +536,6 @@ nonisolated public enum WAVCodec {
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
         func appendUInt32LE(_ value: UInt32) {
-            var le = value.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-        func appendInt16LE(_ value: Int16) {
             var le = value.littleEndian
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
@@ -550,12 +559,20 @@ nonisolated public enum WAVCodec {
         appendASCII("data")
         appendUInt32LE(dataByteCount)
 
-        for sample in samples {
-            let clean = sample.isFinite ? min(1.0, max(-1.0, Double(sample))) : 0.0
-            let scaled = Int(round(clean * 32767.0))
-            let clamped = Int16(min(Int(Int16.max), max(Int(Int16.min), scaled)))
-            appendInt16LE(clamped)
+        // Quantize straight into a preallocated PCM buffer and append it in one copy
+        // (per-sample Data.append dominated encode time).
+        var pcm = [Int16](repeating: 0, count: samples.count)
+        pcm.withUnsafeMutableBufferPointer { out in
+            samples.withUnsafeBufferPointer { input in
+                for i in 0..<input.count {
+                    let sample = input[i]
+                    let clean = sample.isFinite ? min(1.0, max(-1.0, Double(sample))) : 0.0
+                    let scaled = Int(round(clean * 32767.0))
+                    out[i] = Int16(min(Int(Int16.max), max(Int(Int16.min), scaled))).littleEndian
+                }
+            }
         }
+        pcm.withUnsafeBytes { data.append(contentsOf: $0) }
 
         return data
     }
@@ -657,23 +674,25 @@ nonisolated public enum WAVCodec {
         let totalSamples = dSize / bytesPerSample
         let frameCount = totalSamples / ch
 
-        var interleaved = [Float]()
-        interleaved.reserveCapacity(totalSamples)
-
-        if fmt == 1 && bps == 16 {
-            for i in 0..<totalSamples {
-                let pos = dOffset + i * 2
-                let raw = readUInt16LE(at: pos)
-                let signed = Int16(bitPattern: raw)
-                interleaved.append(Float(signed) / 32767.0)
+        // Read samples straight from the payload bytes into a preallocated buffer;
+        // unaligned little-endian loads avoid per-byte indexing and per-sample appends.
+        let interleaved = [Float](unsafeUninitializedCapacity: totalSamples) { out, initialized in
+            bytes.withUnsafeBytes { raw in
+                if fmt == 1 {
+                    for i in 0..<totalSamples {
+                        let bits = raw.loadUnaligned(fromByteOffset: dOffset + i * 2, as: UInt16.self)
+                        let signed = Int16(bitPattern: UInt16(littleEndian: bits))
+                        out[i] = max(-1.0, Float(signed) / 32767.0)
+                    }
+                } else {
+                    for i in 0..<totalSamples {
+                        let bits = raw.loadUnaligned(fromByteOffset: dOffset + i * 4, as: UInt32.self)
+                        let floatVal = Float(bitPattern: UInt32(littleEndian: bits))
+                        out[i] = floatVal.isFinite ? min(1.0, max(-1.0, floatVal)) : 0.0
+                    }
+                }
             }
-        } else if fmt == 3 && bps == 32 {
-            for i in 0..<totalSamples {
-                let pos = dOffset + i * 4
-                let bits = readUInt32LE(at: pos)
-                let floatVal = Float(bitPattern: bits)
-                interleaved.append(floatVal.isFinite ? min(1.0, max(-1.0, floatVal)) : 0.0)
-            }
+            initialized = totalSamples
         }
 
         var mono = [Float](repeating: 0.0, count: frameCount)

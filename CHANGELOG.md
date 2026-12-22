@@ -2,6 +2,22 @@
 
 All notable changes to `ShakeAndSound` are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Changed
+- `WAVCodec.encodePCM16WAV` writes into a preallocated PCM buffer instead of appending to `Data` per sample: 60 s 48 kHz stereo encode 64 ms -> 6.7 ms (release, Apple silicon). Output bytes are unchanged.
+- `WAVCodec.decodeWAV` reads samples with unaligned little-endian loads into a preallocated buffer: 60 s stereo decode 15.3 ms -> 7.7 ms.
+- CI now builds the Swift package and runs `swift test` on macOS.
+
+### Fixed
+- `ProceduralAudioSynthesizer.analyzePCM` and `estimateFundamentalPitch` trapped on finite sample rates large enough to overflow `Int` (for example `1e22`); rates above 384 kHz are now rejected.
+- `sonifySeismicTrace` trapped or tried to allocate an unbounded buffer for very large `audioSampleRate`; it now returns an empty buffer above 384 kHz, matching `synthesize`.
+- PCM16 decoding mapped `-32768` to `-1.00003`; samples are now clamped to `[-1, 1]`.
+- Multichannel `encodePCM16WAV` accepted a sample count that was not a multiple of the channel count and wrote a malformed file; it now throws `WAVCodecError.partialFrame`. Buffers too large for a RIFF data chunk throw `WAVCodecError.audioBufferTooLarge` instead of trapping.
+
+### Tests
+- Added `HostileSampleRateTests` (4 regression tests; 23 tests total).
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

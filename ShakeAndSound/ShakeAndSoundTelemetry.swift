@@ -1,7 +1,7 @@
 import Foundation
 
 nonisolated public enum ShakeAndSoundVersion {
-    public static let current = "0.2.0"
+    public static let current = "0.3.0"
 }
 
 nonisolated public struct SubsystemBenchmarkMetric: Codable, Equatable, Sendable {

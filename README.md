@@ -10,7 +10,7 @@ Built entirely with native Apple frameworks including SwiftUI, AVFoundation, Acc
 
 ```
 +---------------------------------------------------------------------------------------------------+
-|                                   ShakeAndSound v0.2.0 Platform                                   |
+|                                   ShakeAndSound v0.3.0 Platform                                   |
 +---------------------------------+---------------------------------+-------------------------------+
 |       Physical Seismometry      |       Acoustic DSP Studio       |      Audio Intelligence       |
 +---------------------------------+---------------------------------+-------------------------------+
@@ -27,6 +27,13 @@ ShakeAndSound operates across two synchronized sensing domains plus a headless D
 2. **Acoustic & Audio Intelligence ("Sound Studio"):** Captures multi-channel microphone input or procedural synthesized waveforms to perform real-time spectral analysis, noise/cough filtering, bilingual speech-to-text recognition, biometric speaker diarization, tempo/haptic curve synthesis, and conversation summarization.
 
 ---
+
+## What's New in v0.3.0
+
+- **Faster WAV codec:** `WAVCodec.encodePCM16WAV` quantizes into a preallocated PCM buffer and appends it in one copy, and `decodeWAV` reads samples with unaligned little-endian loads into a preallocated buffer. On a 60 s 48 kHz stereo buffer (release build, Apple silicon) encode went from 64 ms to 6.7 ms and decode from 15.3 ms to 7.7 ms. Output is byte-identical to v0.2.0.
+- **Sample-rate hardening:** `analyzePCM`, `estimateFundamentalPitch` and `sonifySeismicTrace` now reject sample rates above 384 kHz instead of trapping on a Double-to-Int overflow (finite rates such as `1e22` used to crash the process) or allocating an unbounded buffer.
+- **WAV correctness:** full-scale negative PCM16 (`-32768`) decodes to `-1.0` instead of `-1.00003`, and multichannel encoding rejects a sample count that is not a whole number of frames (`WAVCodecError.partialFrame`) rather than writing a malformed file.
+- **CI:** the pipeline now builds the package and runs the Swift test suite on macOS.
 
 ## What's New in v0.2.0
 

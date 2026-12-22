@@ -2,11 +2,11 @@ import Foundation
 import Testing
 @testable import ShakeAndSoundCore
 
-@Suite("ShakeAndSound v0.2.0 Core DSP & Kinematics Suite")
+@Suite("ShakeAndSound Core DSP & Kinematics Suite")
 struct ShakeAndSoundTests {
-    @Test("Version constant matches 0.2.0")
-    func versionConstantIs0_2_0() {
-        #expect(ShakeAndSoundVersion.current == "0.2.0")
+    @Test("Version constant matches 0.3.0")
+    func versionConstantIs0_3_0() {
+        #expect(ShakeAndSoundVersion.current == "0.3.0")
     }
 
     @Test("Gravity isolation converges on static tilt vector and rejects DC offset")
@@ -435,7 +435,7 @@ struct ShakeAndSoundTests {
     @Test("End-to-end benchmark suite verification and JSON roundtrip")
     func endToEndBenchmarkSuiteVerification() throws {
         let report = ShakeAndSoundBenchmarkSuite.run(iterations: 6)
-        #expect(report.version == "0.2.0")
+        #expect(report.version == "0.3.0")
         #expect(report.allVerificationsPassed)
         #expect(report.metrics.count == 4)
 
