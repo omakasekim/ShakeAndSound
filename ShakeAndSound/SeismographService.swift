@@ -9,6 +9,7 @@ public struct SeismicSample: Identifiable, Sendable {
     public let y: Double
     public let z: Double
     public let magnitude: Double
+    public let staLtaRatio: Double
     public let isTriggered: Bool
 }
 
@@ -20,13 +21,19 @@ public struct SeismicEvent: Identifiable, Sendable {
     public let label: String
 }
 
+/// Draws input activity as a seismogram.
+///
+/// Macs offer no public accelerometer interface, so nothing here is a measured acceleration. Key
+/// presses, pointer movement, window moves and, while recording, the microphone level are turned
+/// into impulses with fixed weights. They run through the same STA/LTA trigger and
+/// `MotionKinematicsEngine` that would process real accelerometer data. All values are relative.
 @MainActor
 public final class SeismographService: ObservableObject {
     public static let shared = SeismographService()
 
     // MARK: - Published State
     @Published public private(set) var isMonitoring: Bool = false
-    @Published public private(set) var currentPGA: Double = 0.0          // Peak Ground Acceleration in mg
+    @Published public private(set) var currentPGA: Double = 0.0          // Activity level, relative units
     @Published public private(set) var staLtaRatio: Double = 1.0        // Real-time STA/LTA ratio
     @Published public private(set) var isEventTriggered: Bool = false
     @Published public private(set) var recentSamples: [SeismicSample] = []
@@ -39,21 +46,18 @@ public final class SeismographService: ObservableObject {
 
     // Settings
     @Published public var triggerThreshold: Double = 3.0
-    @Published public var isSimulatedMode: Bool = false                  // Physical Sensor Fusion Active
-    @Published public var sensorSensitivity: Double = 2.5                // High-responsiveness default
+    @Published public var sensorSensitivity: Double = 2.5                // Gain of all inputs
     @Published public var isManuallyPaused: Bool = false                 // Explicit user pause tracking
 
-    // Real-Time Physical Sensor Inputs
-    private var physicalMotionX: Double = 0.0
-    private var physicalMotionY: Double = 0.0
-    private var physicalMotionZ: Double = 0.0
+    // Impulses of the current sample step
+    private var motionX: Double = 0.0
+    private var motionY: Double = 0.0
+    private var motionZ: Double = 0.0
     private var impulseStrength: Double = 0.0
-    private var impulseLabel: String = "외력 충격"
+    private var impulseLabel: String = "입력"
     private var kinematicsEngine = MotionKinematicsEngine()
 
     // Trackpad / Mouse Shake Tracking
-    private var lastPointerLocation: CGPoint = .zero
-    private var lastPointerTime: Date = Date()
     private var lastPointerSignX: Double = 0.0
     private var pointerShakeCount: Int = 0
 
@@ -78,19 +82,15 @@ public final class SeismographService: ObservableObject {
         // 1. Ensure windows accept mouse movement events
         NSApplication.shared.windows.forEach { $0.acceptsMouseMovedEvents = true }
 
-        // 2. Passive acoustic vibration monitoring (does not interfere with Sound Studio)
+        // 2. Keyboard, mouse and trackpad events of this app's own windows
+        setupInputEventMonitor()
 
-        // 3. Install physical keyboard & mouse/trackpad event monitor
-        setupPhysicalMotionEventMonitor()
-
-        // 4. Window move / jolt observer
+        // 3. Window moves
         setupWindowMoveObserver()
 
-        // 5. High-frequency 40ms sampling loop (25 samples per second)
+        // 4. One sample every 40 ms
         timer = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.sampleStep()
-            }
+            MainActor.assumeIsolated { self?.sampleStep() }
         }
     }
 
@@ -129,13 +129,15 @@ public final class SeismographService: ObservableObject {
         ariasIntensity = 0.0
         detectedPattern = .idle
         kinematicsEngine.reset()
-        physicalMotionX = 0
-        physicalMotionY = 0
-        physicalMotionZ = 0
+        motionX = 0
+        motionY = 0
+        motionZ = 0
+        impulseStrength = 0
+        pointerShakeCount = 0
     }
 
-    // MARK: - Physical Event Monitors (Keyboard & Mouse)
-    private func setupPhysicalMotionEventMonitor() {
+    // MARK: - Event Monitors
+    private func setupInputEventMonitor() {
         guard eventMonitor == nil else { return }
 
         eventMonitor = NSEvent.addLocalMonitorForEvents(
@@ -144,7 +146,7 @@ public final class SeismographService: ObservableObject {
             guard let self = self, self.isMonitoring else { return event }
 
             if event.type == .keyDown {
-                // Real physical keyboard typing detected!
+                // Only the fact that a key was pressed is used, never which one.
                 self.registerTypingImpulse()
                 return event
             }
@@ -162,9 +164,9 @@ public final class SeismographService: ObservableObject {
 
                 let shakeMultiplier = 1.0 + Double(self.pointerShakeCount) * 1.8
                 let boost = (speed * 0.9 * shakeMultiplier) * (self.sensorSensitivity / 2.0)
-                self.physicalMotionX += dx * 0.7 * shakeMultiplier
-                self.physicalMotionY += dy * 0.7 * shakeMultiplier
-                self.physicalMotionZ += boost * 0.8
+                self.motionX += dx * 0.7 * shakeMultiplier
+                self.motionY += dy * 0.7 * shakeMultiplier
+                self.motionZ += boost * 0.8
                 self.impulseLabel = self.pointerShakeCount >= 2 ? "트랙패드/마우스 흔들기" : "포인터 모션"
             }
 
@@ -185,54 +187,22 @@ public final class SeismographService: ObservableObject {
         }
     }
 
-    // MARK: - Direct Physical Actions
-    public func registerPointerMotion(location: CGPoint) {
-        let now = Date()
-        lastPointerTime = now
-
-        let dx = location.x - lastPointerLocation.x
-        let dy = location.y - lastPointerLocation.y
-        lastPointerLocation = location
-
-        let speed = sqrt(dx * dx + dy * dy)
-        guard speed > 2.0 else { return }
-
-        let signX = dx > 0 ? 1.0 : -1.0
-        if lastPointerSignX != 0 && signX != lastPointerSignX {
-            pointerShakeCount = min(10, pointerShakeCount + 1)
-        }
-        lastPointerSignX = signX
-
-        let shakeFactor = 1.0 + Double(pointerShakeCount) * 1.6
-        let impulse = (speed * 0.85 * shakeFactor) * (sensorSensitivity / 2.0)
-        physicalMotionX += Double(dx) * 0.6 * shakeFactor
-        physicalMotionY += Double(dy) * 0.6 * shakeFactor
-        physicalMotionZ += impulse * 0.75
-        impulseLabel = pointerShakeCount >= 2 ? "트랙패드 좌우 흔들기" : "트랙패드 스와이프"
-    }
-
+    // MARK: - Impulses
     public func registerTypingImpulse() {
-        let keyShock = Double.random(in: 18.0...32.0) * sensorSensitivity
-        physicalMotionZ += keyShock
-        physicalMotionX += Double.random(in: -keyShock...keyShock) * 0.45
-        physicalMotionY += Double.random(in: -keyShock...keyShock) * 0.45
-        impulseLabel = "키보드 타이핑 진동 (Keystroke)"
+        motionZ += 25.0 * sensorSensitivity
+        impulseLabel = "키보드 입력"
     }
 
     public func registerWindowShake() {
         let windowJolt = 45.0 * sensorSensitivity
-        physicalMotionZ += windowJolt
-        physicalMotionX += Double.random(in: -windowJolt...windowJolt) * 0.6
-        physicalMotionY += Double.random(in: -windowJolt...windowJolt) * 0.6
-        impulseLabel = "윈도우/맥북 흔들림 (Chassis Shake)"
+        motionZ += windowJolt
+        impulseLabel = "창 이동"
     }
 
     public func injectDirectShake(intensity: Double) {
         let boosted = intensity * 50.0 * sensorSensitivity
-        physicalMotionX += Double.random(in: -boosted...boosted)
-        physicalMotionY += Double.random(in: -boosted...boosted)
-        physicalMotionZ += boosted
-        impulseLabel = "터치/드래그 진동"
+        motionZ += boosted
+        impulseLabel = "그래프 드래그"
     }
 
     public func injectImpulse(type: String, strength: Double = 1.0) {
@@ -240,60 +210,54 @@ public final class SeismographService: ObservableObject {
         impulseLabel = type
     }
 
-    // MARK: - Sensor Fusion Sample Step
+    // MARK: - Sample Step
     private func sampleStep() {
-        // 1. Acoustic chassis & structural vibration via microphone diaphragm
+        // 1. Microphone level, only while Sound Studio is recording
         let audioLevel = Double(AudioWaveformEngine.shared.rawLevel)
         if audioLevel > 0.025 {
-            let acousticChassisShock = pow(audioLevel, 1.2) * 75.0 * sensorSensitivity
-            physicalMotionZ += acousticChassisShock
-            physicalMotionX += acousticChassisShock * Double.random(in: -0.6...0.6)
-            physicalMotionY += acousticChassisShock * Double.random(in: -0.6...0.6)
-            if acousticChassisShock > 12.0 && impulseLabel.isEmpty {
-                impulseLabel = "책상/맥북 충격 (Acoustic Chassis Shock)"
-            }
+            let soundImpulse = pow(audioLevel, 1.2) * 75.0 * sensorSensitivity
+            motionZ += soundImpulse
+            if soundImpulse > 12.0 { impulseLabel = "마이크 소리" }
         }
 
-        // 2. Hardware Test Impulse decay
+        // 2. Test impulse with a fast decay
         if impulseStrength > 0.01 {
-            let impulse = impulseStrength * Double.random(in: 0.8...1.2) * sensorSensitivity
-            physicalMotionX += impulse * 0.7
-            physicalMotionY += impulse * 0.5
-            physicalMotionZ += impulse * 1.1
-            impulseStrength *= 0.75 // fast decay
+            let impulse = impulseStrength * sensorSensitivity
+            motionX += impulse * 0.7
+            motionY += impulse * 0.5
+            motionZ += impulse * 1.1
+            impulseStrength *= 0.75
         }
 
-        // 3. Combine with ambient micro-tremor noise (0.1 ~ 0.3 mg)
-        let noiseX = Double.random(in: -0.2...0.2) + physicalMotionX
-        let noiseY = Double.random(in: -0.2...0.2) + physicalMotionY
-        let noiseZ = Double.random(in: -0.2...0.2) + physicalMotionZ
+        let x = motionX
+        let y = motionY
+        let z = motionZ
 
-        // Smooth physical motion decay
-        physicalMotionX *= 0.65
-        physicalMotionY *= 0.65
-        physicalMotionZ *= 0.65
+        motionX *= 0.65
+        motionY *= 0.65
+        motionZ *= 0.65
 
-        if abs(physicalMotionX) < 0.3 {
+        if abs(motionX) < 0.3 {
             pointerShakeCount = max(0, pointerShakeCount - 1)
         }
 
-        // Calculate 3-axis magnitude & Peak Ground Acceleration (PGA)
-        let rawMag = sqrt(noiseX * noiseX + noiseY * noiseY + noiseZ * noiseZ)
+        let rawMag = sqrt(x * x + y * y + z * z)
         let mag = rawMag * sensorSensitivity
         let pga = mag * 1.2
 
-        // 4. Seismological STA/LTA (Short-Term Average / Long-Term Average) Event Trigger
+        // 3. STA/LTA trigger (short-term over long-term average energy)
         let instantEnergy = mag * mag
         staEnergy = staAlpha * instantEnergy + (1.0 - staAlpha) * staEnergy
         ltaEnergy = ltaAlpha * instantEnergy + (1.0 - ltaAlpha) * ltaEnergy
 
         let ratio = max(0.5, staEnergy / max(0.001, ltaEnergy))
-        let triggered = ratio >= triggerThreshold || pga > 14.0
+        // Without a floor, any tiny input after a quiet minute would have a huge ratio.
+        let triggered = (ratio >= triggerThreshold && pga > 2.0) || pga > 14.0
 
         let kinematicFrame = kinematicsEngine.ingest(
-            rawX: noiseX * sensorSensitivity,
-            rawY: noiseY * sensorSensitivity,
-            rawZ: noiseZ * sensorSensitivity,
+            rawX: x * sensorSensitivity,
+            rawY: y * sensorSensitivity,
+            rawZ: z * sensorSensitivity,
             dt: 0.04
         )
 
@@ -311,7 +275,7 @@ public final class SeismographService: ObservableObject {
                 timestamp: Date(),
                 peakPGA: pga,
                 staLtaRatio: ratio,
-                label: pga > 25.0 ? "\(impulseLabel) (\(String(format: "%.1f", pga)) mg)" : "진동 감지 (Tremor)"
+                label: impulseLabel
             )
             detectedEvents.insert(event, at: 0)
             if detectedEvents.count > 30 {
@@ -321,10 +285,11 @@ public final class SeismographService: ObservableObject {
 
         let sample = SeismicSample(
             timestamp: Date(),
-            x: noiseX,
-            y: noiseY,
-            z: noiseZ,
+            x: x,
+            y: y,
+            z: z,
             magnitude: mag,
+            staLtaRatio: ratio,
             isTriggered: triggered
         )
 
@@ -334,12 +299,11 @@ public final class SeismographService: ObservableObject {
         }
     }
 
+    /// The visible trace as a WAV file. Throws `WAVCodecError.emptyAudioBuffer` if there is none.
     public func exportRecentSeismicSonificationWAV(sampleRate: Int = 48_000) throws -> Data {
-        let magnitudes = recentSamples.isEmpty ? [0.2, 4.0, 18.0, 42.0, 12.0, 1.5] : recentSamples.map(\.magnitude)
-        let ratios = Array(repeating: max(1.0, staLtaRatio), count: magnitudes.count)
         let pcm = ProceduralAudioSynthesizer.sonifySeismicTrace(
-            magnitudesMg: magnitudes,
-            staLtaRatios: ratios,
+            magnitudesMg: recentSamples.map(\.magnitude),
+            staLtaRatios: recentSamples.map(\.staLtaRatio),
             sampleIntervalSeconds: 0.04,
             audioSampleRate: Double(sampleRate)
         )

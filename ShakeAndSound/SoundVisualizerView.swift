@@ -97,7 +97,8 @@ public struct SoundVisualizerView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 280)
+                    .labelsHidden()
+                    .fixedSize()
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
@@ -106,7 +107,7 @@ public struct SoundVisualizerView: View {
 
                 // Bottom meter indicator
                 HStack(spacing: 12) {
-                    Text(String(format: "RMS: %.2f", audioEngine.audioLevel))
+                    Text(String(format: "LEVEL: %.2f", audioEngine.audioLevel))
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.cyan.opacity(0.8))
 
@@ -153,7 +154,7 @@ struct JarvisWaveRibbon: View {
     let isRunning: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isRunning)) { timeline in
             let date = timeline.date
             let time = date.timeIntervalSinceReferenceDate
 
@@ -201,10 +202,10 @@ struct JarvisWaveRibbon: View {
                     }
 
                     // Draw glowing wave stroke
-                    context.addFilter(.blur(radius: 6))
-                    context.stroke(path, with: .color(config.color.opacity(config.opacity * 0.5)), lineWidth: config.width + 4)
-
-                    context.addFilter(.blur(radius: 0))
+                    context.drawLayer { glow in
+                        glow.addFilter(.blur(radius: 6))
+                        glow.stroke(path, with: .color(config.color.opacity(config.opacity * 0.5)), lineWidth: config.width + 4)
+                    }
                     context.stroke(path, with: .color(config.color.opacity(config.opacity)), lineWidth: config.width)
                 }
 
@@ -251,7 +252,7 @@ struct SiriHologramOrb: View {
     let isRunning: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isRunning)) { timeline in
             let date = timeline.date
             let time = date.timeIntervalSinceReferenceDate
             let reactiveScale: CGFloat = 1.0 + CGFloat(level) * (isRunning ? 0.65 : 0.08)

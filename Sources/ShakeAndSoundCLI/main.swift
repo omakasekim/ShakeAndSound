@@ -50,7 +50,7 @@ func printUsage() {
       shakeandsound-cli --version
       shakeandsound-cli --help
       shakeandsound-cli analyze-motion [--pattern <idle|tremor|tap|double-tap|shake|shear>] [--samples <N>] [--dt <sec>] [--json]
-      shakeandsound-cli synth [--waveform <sine|triangle|sawtooth|square|noise|seismic-fm>] [--freq <Hz>] [--duration <sec>] [--sample-rate <Hz>] [--output <file.wav>] [--json]
+      shakeandsound-cli synth [--waveform <sine|triangle|sawtooth|square|noise|seismic-fm>] [--freq <Hz>] [--duration <sec>] [--sample-rate <Hz>] [--output <file.wav>] [--force] [--json]
       shakeandsound-cli tempo-curve [--bpm <BPM>] [--duration <sec>] [--curve <linear|exponential|logarithmic|sigmoid|loudness>] [--json]
       shakeandsound-cli benchmark [--iterations <N>] [--json]
     """
@@ -197,6 +197,7 @@ func runSynth(args: [String]) throws {
     var duration = 0.25
     var sampleRate = 48_000
     var outputPath: String?
+    var force = false
     var jsonOutput = false
 
     var i = 0
@@ -233,10 +234,16 @@ func runSynth(args: [String]) throws {
             }
             i += 1
             outputPath = args[i]
+        case "--force":
+            force = true
         default:
             throw CLIError.message("Unknown option '\(arg)' for synth")
         }
         i += 1
+    }
+
+    guard waveform == .whiteNoise || freq < Double(sampleRate) / 2.0 else {
+        throw CLIError.message("--freq must be below half the sample rate (\(sampleRate / 2) Hz at \(sampleRate) Hz)")
     }
 
     let voice = SynthVoiceSpec(
@@ -262,7 +269,11 @@ func runSynth(args: [String]) throws {
 
     if let path = outputPath {
         let url = URL(fileURLWithPath: path)
-        try wavData.write(to: url, options: .atomic)
+        do {
+            try wavData.write(to: url, options: force ? .atomic : .withoutOverwriting)
+        } catch CocoaError.fileWriteFileExists {
+            throw CLIError.message("'\(path)' already exists. Use --force to replace it.")
+        }
     }
 
     if jsonOutput {
@@ -282,10 +293,11 @@ func runSynth(args: [String]) throws {
         print("ShakeAndSound Procedural Synthesis & DSP Report (v\(ShakeAndSoundVersion.current))")
         print("  Waveform               : \(waveform.rawValue)")
         print("  Target Frequency       : \(String(format: "%.2f", freq)) Hz")
-        print("  Detected Pitch (F0)    : \(String(format: "%.2f", analysis.fundamentalPitchHz)) Hz")
+        let pitch = analysis.fundamentalPitchHz
+        print("  Detected Pitch (F0)    : \(pitch > 0 ? String(format: "%.2f Hz", pitch) : "none between 65 and 1000 Hz")")
         print("  Sample Rate / Frames   : \(sampleRate) Hz / \(samples.count) frames")
         print("  RMS Power / dBFS       : \(String(format: "%.4f", analysis.rmsPower)) (\(String(format: "%.2f", analysis.decibelsFS)) dBFS)")
-        print("  Spectral Centroid      : \(String(format: "%.2f", analysis.spectralCentroid))")
+        print("  Spectral Centroid      : \(String(format: "%.2f", analysis.spectralCentroid)) Hz")
         print("  RIFF WAV Container     : \(wavData.count) bytes")
         if let path = outputPath {
             print("  Saved WAV File         : \(path)")

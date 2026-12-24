@@ -29,7 +29,7 @@ nonisolated public enum ShakeAndSoundBenchmarkSuite {
         dt: Double = 0.04,
         gravityVectorMg: Vector3D = Vector3D(x: 110.0, y: -75.0, z: 980.0)
     ) -> [Vector3D] {
-        let count = max(16, min(2048, sampleCount))
+        let count = max(8, min(4096, sampleCount))
         let safeDt = (dt.isFinite && dt >= 0.001) ? dt : 0.04
         var trace = [Vector3D]()
         trace.reserveCapacity(count)

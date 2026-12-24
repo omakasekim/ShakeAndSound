@@ -2,7 +2,6 @@ import SwiftUI
 
 public struct SeismoView: View {
     @ObservedObject var seismoService = SeismographService.shared
-    @FocusState private var isViewFocused: Bool
 
     public init() {}
 
@@ -12,9 +11,9 @@ public struct SeismoView: View {
             HStack(spacing: 16) {
                 // PGA Card
                 StatCard(
-                    title: "PEAK GROUND ACCEL",
-                    value: String(format: "%.2f mg", seismoService.currentPGA),
-                    subvalue: seismoService.currentPGA > 12.0 ? "강한 진동 발생" : "정상 배경 진동",
+                    title: "ACTIVITY LEVEL",
+                    value: String(format: "%.2f", seismoService.currentPGA),
+                    subvalue: seismoService.currentPGA > 12.0 ? "강한 입력" : "입력 적음",
                     icon: "waveform.path.ecg",
                     tintColor: seismoService.currentPGA > 12.0 ? .orange : .cyan
                 )
@@ -30,9 +29,9 @@ public struct SeismoView: View {
 
                 // Status Card
                 StatCard(
-                    title: "PHYSICAL SENSOR STATUS",
-                    value: seismoService.isMonitoring ? (seismoService.isEventTriggered ? "SHAKE DETECTED!" : "LIVE SENSING") : (seismoService.isManuallyPaused ? "PAUSED BY USER" : "IDLE"),
-                    subvalue: seismoService.isManuallyPaused ? "일시정지됨 • 탭 이동해도 유지됨" : "Keyboard + Trackpad + Acoustic Fusion",
+                    title: "INPUT STATUS",
+                    value: seismoService.isMonitoring ? (seismoService.isEventTriggered ? "ACTIVITY DETECTED" : "WATCHING INPUT") : (seismoService.isManuallyPaused ? "PAUSED BY USER" : "IDLE"),
+                    subvalue: seismoService.isManuallyPaused ? "일시정지됨, 탭을 바꿔도 유지됨" : "키보드, 포인터, 창 이동, 녹음 중 마이크",
                     icon: seismoService.isManuallyPaused ? "pause.circle.fill" : "wave.3.forward",
                     tintColor: seismoService.isEventTriggered ? .red : (seismoService.isMonitoring ? .green : (seismoService.isManuallyPaused ? .orange : .secondary))
                 )
@@ -41,14 +40,14 @@ public struct SeismoView: View {
             // Real-time Helicorder / Waveform Canvas
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("HELICORDER WAVEFORM (REAL-TIME SEISMIC FEED)", systemImage: "waveform.path.badge.plus")
+                    Label("INPUT ACTIVITY AS A SEISMOGRAM", systemImage: "waveform.path.badge.plus")
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
                         .foregroundColor(seismoService.isEventTriggered ? .red : .cyan)
 
                     Spacer()
 
                     if seismoService.isEventTriggered {
-                        Text("🚨 진동 이벤트 감지됨!")
+                        Text("입력 이벤트 감지됨")
                             .font(.system(size: 11, weight: .heavy, design: .monospaced))
                             .foregroundColor(.red)
                     }
@@ -84,7 +83,7 @@ public struct SeismoView: View {
                         var wavePath = Path()
                         for (i, sample) in samples.enumerated() {
                             let x = CGFloat(i) * stepX
-                            let yOffset = CGFloat(sample.magnitude) * 2.2
+                            let yOffset = min(midY - 4, CGFloat(sample.magnitude) * 2.2)
                             let y = midY - yOffset
 
                             if i == 0 {
@@ -94,10 +93,11 @@ public struct SeismoView: View {
                             }
                         }
 
-                        context.addFilter(.blur(radius: 2))
-                        context.stroke(wavePath, with: .color(seismoService.isEventTriggered ? Color.red.opacity(0.7) : Color.cyan.opacity(0.4)), lineWidth: 3)
-
-                        context.addFilter(.blur(radius: 0))
+                        // The blur stays inside this layer; the line on top is drawn sharp.
+                        context.drawLayer { glow in
+                            glow.addFilter(.blur(radius: 2))
+                            glow.stroke(wavePath, with: .color(seismoService.isEventTriggered ? Color.red.opacity(0.7) : Color.cyan.opacity(0.4)), lineWidth: 3)
+                        }
                         context.stroke(wavePath, with: .color(seismoService.isEventTriggered ? Color.red : Color.cyan), lineWidth: 1.6)
                     }
 
@@ -118,7 +118,7 @@ public struct SeismoView: View {
 
             // Real-Time Sensor Input Status & Sensitivity Slider
             HStack(spacing: 12) {
-                Label("센서 감도:", systemImage: "slider.horizontal.3")
+                Label("입력 감도:", systemImage: "slider.horizontal.3")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.cyan)
 
@@ -135,7 +135,7 @@ public struct SeismoView: View {
                     Circle()
                         .fill(seismoService.isMonitoring ? Color.green : Color.gray)
                         .frame(width: 6, height: 6)
-                    Text("🟢 실시간 감지 중: 키보드 타이핑, 트랙패드/마우스 흔들기, 책상/맥북 충격")
+                    Text("Mac에는 공개된 가속도 센서가 없습니다. 이 앱 안의 입력을 상대값으로 그리며, 어떤 키를 눌렀는지는 읽지 않습니다.")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
@@ -146,36 +146,36 @@ public struct SeismoView: View {
 
             // Quick Impulse Injection Buttons
             VStack(alignment: .leading, spacing: 10) {
-                Text("TEST IMPULSE INJECTION (원터치 충격 시뮬레이션)")
+                Text("TEST IMPULSES (시뮬레이션)")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(.secondary)
 
                 HStack(spacing: 12) {
                     Button {
-                        seismoService.injectImpulse(type: "책상 톡톡 두드림", strength: 0.7)
+                        seismoService.injectImpulse(type: "시뮬레이션: 책상 두드림", strength: 0.7)
                     } label: {
                         Label("책상 두드림 (Tap)", systemImage: "hand.tap.fill")
                     }
                     .buttonStyle(.bordered)
 
                     Button {
-                        seismoService.injectImpulse(type: "키보드 타이핑 진동", strength: 0.4)
+                        seismoService.injectImpulse(type: "시뮬레이션: 타이핑", strength: 0.4)
                     } label: {
                         Label("타이핑 진동", systemImage: "keyboard.fill")
                     }
                     .buttonStyle(.bordered)
 
                     Button {
-                        seismoService.injectImpulse(type: "발걸음 쿵쿵 충격", strength: 0.9)
+                        seismoService.injectImpulse(type: "시뮬레이션: 발걸음", strength: 0.9)
                     } label: {
                         Label("발걸음 충격", systemImage: "figure.walk")
                     }
                     .buttonStyle(.bordered)
 
                     Button {
-                        seismoService.injectImpulse(type: "강한 지진 흔들림", strength: 2.2)
+                        seismoService.injectImpulse(type: "시뮬레이션: 지진", strength: 2.2)
                     } label: {
-                        Label("지진 경보 이벤트", systemImage: "exclamationmark.triangle.fill")
+                        Label("지진 흔들림", systemImage: "exclamationmark.triangle.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -189,7 +189,7 @@ public struct SeismoView: View {
                             seismoService.resumeByUser()
                         }
                     } label: {
-                        Label(seismoService.isMonitoring ? "모니터링 일시정지" : "지진계 시작",
+                        Label(seismoService.isMonitoring ? "모니터링 일시정지" : "모니터링 시작",
                               systemImage: seismoService.isMonitoring ? "pause.fill" : "play.fill")
                     }
                     .buttonStyle(.borderedProminent)
@@ -201,7 +201,7 @@ public struct SeismoView: View {
             if !seismoService.detectedEvents.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("DETECTED TREMOR EVENTS LOG (\(seismoService.detectedEvents.count)건)")
+                        Text("DETECTED EVENTS (\(seismoService.detectedEvents.count)건)")
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(.secondary)
                         Spacer()
@@ -220,7 +220,7 @@ public struct SeismoView: View {
 
                                     Spacer()
 
-                                    Text("PGA: \(String(format: "%.1f", event.peakPGA)) mg")
+                                    Text("세기: \(String(format: "%.1f", event.peakPGA))")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(.orange)
 
@@ -243,25 +243,7 @@ public struct SeismoView: View {
             }
         }
         .padding()
-        .focusable()
-        .focused($isViewFocused)
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let location):
-                seismoService.registerPointerMotion(location: location)
-            case .ended:
-                break
-            }
-        }
-        .onKeyPress { _ in
-            seismoService.registerTypingImpulse()
-            return .ignored
-        }
         .onAppear {
-            isViewFocused = true
-            DispatchQueue.main.async {
-                NSApplication.shared.windows.forEach { $0.acceptsMouseMovedEvents = true }
-            }
             if !seismoService.isMonitoring && !seismoService.isManuallyPaused {
                 seismoService.startMonitoring()
             }

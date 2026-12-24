@@ -26,8 +26,12 @@ public struct ContentView: View {
 
     @State private var activeTab: NavigationTab = .sound
     @State private var visualizerStyle: VisualizerStyle = .jarvisWave
-    @State private var editableTranscript: String = ""
+    /// The user's own version of the transcript; nil while nothing has been edited.
+    @State private var draft: TranscriptDraft?
     @State private var showingCopiedToast = false
+    @State private var showingClearConfirmation = false
+    @State private var showingDiscardEditsConfirmation = false
+    @State private var showingExporter = false
     @State private var transcriptionViewMode: Int = 0 // 0: Segment Cards, 1: Text Editor
     @State private var isApiKeyLocked: Bool = true
     @State private var showingUnlockAlert: Bool = false
@@ -50,7 +54,7 @@ public struct ContentView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Shake & Sound")
                             .font(.system(size: 15, weight: .bold, design: .rounded))
-                        Text("AI Voice & Seismograph")
+                        Text("Transcripts & Input Activity")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
                     }
@@ -111,7 +115,7 @@ public struct ContentView: View {
                     }
 
                     if speechService.currentLivePitchHz > 60 {
-                        Text("🎙 피치: \(Int(speechService.currentLivePitchHz)) Hz")
+                        Text("피치: \(Int(speechService.currentLivePitchHz)) Hz")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.cyan)
                     }
@@ -120,16 +124,10 @@ public struct ContentView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.green)
 
-                    if classifier.isNoiseOrCoughDetected {
-                        Text(classifier.currentSoundLabel)
+                    if speechService.isTranscribing {
+                        Text("소리: \(classifier.currentSoundLabel)")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(.orange)
-                    }
-
-                    if let usage = summarizer.lastTokenUsage {
-                        Text("잔여 토큰: \(String(format: "%.1f", usage.remainingPercentage))%")
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundColor(.green)
+                            .foregroundColor(classifier.isNoiseDetected ? .orange : .secondary)
                     }
                 }
                 .padding(12)
@@ -175,13 +173,39 @@ public struct ContentView: View {
                 }
             }
         }
+        .onChange(of: speechService.segments) { _, segments in
+            draft?.reconcile(with: segments)
+        }
+        .confirmationDialog("전사 내용을 모두 지울까요?", isPresented: $showingClearConfirmation) {
+            Button("모두 지우기", role: .destructive) {
+                speechService.clearTranscript()
+                draft = nil
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("직접 고친 내용도 함께 지워지며 되돌릴 수 없습니다.")
+        }
+        .confirmationDialog("고친 내용을 버리고 인식된 원문으로 돌아갈까요?", isPresented: $showingDiscardEditsConfirmation) {
+            Button("고친 내용 버리기", role: .destructive) { draft = nil }
+            Button("취소", role: .cancel) {}
+        }
+        .fileExporter(
+            isPresented: $showingExporter,
+            document: PlainTextFile(text: currentCombinedTranscript),
+            contentType: .plainText,
+            defaultFilename: "transcript"
+        ) { result in
+            if case .failure(let error) = result {
+                speechService.errorMessage = "저장하지 못했습니다: \(error.localizedDescription)"
+            }
+        }
         .alert("API 키 잠금 해제 확인", isPresented: $showingUnlockAlert) {
             Button("잠금 해제", role: .destructive) {
                 isApiKeyLocked = false
             }
             Button("취소", role: .cancel) {}
         } message: {
-            Text("API 키를 수정하려면 잠금을 해제해야 합니다. 키가 노출되거나 원치 않게 변경될 수 있으니 수정 후 반드시 다시 잠금 상태로 설정해주세요.")
+            Text("잠금은 실수로 키를 바꾸는 것만 막습니다.")
         }
     }
 
@@ -192,19 +216,19 @@ public struct ContentView: View {
                 // 1. Jarvis / Siri Waveform Hero Visualizer
                 SoundVisualizerView(audioEngine: audioEngine, selectedStyle: $visualizerStyle)
 
-                // 2. Cough & Noise Suppression Banner (Real-time Feedback)
-                if classifier.isNoiseOrCoughDetected {
+                // 2. Notice for coughs, typing and similar sounds
+                if classifier.isNoiseDetected {
                     HStack(spacing: 8) {
-                        Image(systemName: "speaker.slash.fill")
+                        Image(systemName: "ear")
                             .foregroundColor(.orange)
-                        Text("소음/기침 차단 필터 활성:")
+                        Text("소음 감지:")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundColor(.orange)
                         Text(classifier.currentSoundLabel)
                             .font(.system(size: 12))
                             .foregroundColor(.white)
                         Spacer()
-                        Text("전사 왜곡 방지됨")
+                        Text("표시만 하며 전사에서 제거하지는 않습니다")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
@@ -231,6 +255,7 @@ public struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(speechService.isTranscribing ? .red : .cyan)
+                    .disabled(speechService.isStarting)
 
                     // Language Mode Badge (Fixed or Auto)
                     HStack(spacing: 6) {
@@ -250,7 +275,7 @@ public struct ContentView: View {
                     // Recognition Language Picker
                     Picker("", selection: Binding(
                         get: { speechService.selectedLocale },
-                        set: { speechService.setLocale($0, audioEngine: audioEngine) }
+                        set: { speechService.setLocale($0) }
                     )) {
                         ForEach(SupportedLocale.allCases) { loc in
                             Text(loc.displayName).tag(loc)
@@ -260,22 +285,22 @@ public struct ContentView: View {
 
                     // Clear Button
                     Button {
-                        speechService.clearTranscript()
-                        editableTranscript = ""
+                        showingClearConfirmation = true
                     } label: {
                         Label("지우기", systemImage: "trash")
                     }
                     .buttonStyle(.bordered)
+                    .disabled(currentCombinedTranscript.isEmpty && speechService.currentLiveText.isEmpty)
                 }
 
-                // 4. Biometric Speaker Diarization & Voice Profiling Bar
+                // 4. Speakers, told apart by average pitch
                 HStack(spacing: 10) {
-                    Label("스마트 화자 분리 (Biometrics):", systemImage: "person.wave.2.fill")
+                    Label("화자 (평균 음높이):", systemImage: "person.wave.2.fill")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.cyan)
 
                     ForEach(1...3, id: \.self) { id in
-                        let profile = speechService.biometricProfiles[id]
+                        let profile = speechService.pitchProfiles[id]
                         Button {
                             speechService.selectSpeaker(id: id)
                         } label: {
@@ -320,7 +345,7 @@ public struct ContentView: View {
                         .background(Color.white.opacity(0.05), in: Capsule())
                     }
 
-                    Toggle("음향 피치 자동 분리", isOn: $speechService.smartAcousticDiarization)
+                    Toggle("음높이로 자동 전환", isOn: $speechService.switchesSpeakerByPitch)
                         .toggleStyle(.switch)
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
@@ -330,7 +355,7 @@ public struct ContentView: View {
                 .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
 
                 // Error Message if any
-                if let err = speechService.errorMessage ?? audioEngine.errorMessage ?? summarizer.errorMessage {
+                if let err = speechService.errorMessage ?? classifier.errorMessage ?? summarizer.errorMessage {
                     HStack {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundColor(.yellow)
@@ -373,9 +398,18 @@ public struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                             .help("전사 내용 복사")
+
+                            Button {
+                                showingExporter = true
+                            } label: {
+                                Label("저장", systemImage: "square.and.arrow.down")
+                                    .font(.system(size: 11))
+                            }
+                            .help("전사 내용을 텍스트 파일로 저장")
+                            .disabled(currentCombinedTranscript.isEmpty)
                         }
 
-                        // Display Mode 0: Conversational Segment Cards with Biometrics & Language Badges
+                        // Display Mode 0: segment cards
                         if transcriptionViewMode == 0 {
                             ZStack(alignment: .topLeading) {
                                 RoundedRectangle(cornerRadius: 12)
@@ -387,7 +421,7 @@ public struct ContentView: View {
                                         Image(systemName: "mic.badge.plus")
                                             .font(.system(size: 28))
                                             .foregroundColor(.cyan.opacity(0.4))
-                                        Text("마이크 녹음을 시작하면 화자(Biometrics)와 언어가 자동 분석되어 실시간 기록됩니다.\n기침, 소음은 자동으로 필터링됩니다.")
+                                        Text("마이크 녹음을 시작하면 말한 내용이 여기에 기록됩니다.\n화자는 음높이로 추정하며, 위에서 직접 고를 수도 있습니다.")
                                             .font(.system(size: 12))
                                             .foregroundColor(.secondary.opacity(0.7))
                                             .multilineTextAlignment(.center)
@@ -426,7 +460,7 @@ public struct ContentView: View {
                                                             .padding(.vertical, 2)
                                                             .background(Color.white.opacity(0.08), in: Capsule())
 
-                                                        Text(formatTime(seg.timestamp))
+                                                        Text(TranscriptFormat.clockTime(seg.timestamp))
                                                             .font(.system(size: 10, design: .monospaced))
                                                             .foregroundColor(.secondary)
                                                     }
@@ -482,7 +516,14 @@ public struct ContentView: View {
                             ZStack(alignment: .topLeading) {
                                 TextEditor(text: Binding(
                                     get: { currentCombinedTranscript },
-                                    set: { editableTranscript = $0 }
+                                    set: { newText in
+                                        guard newText != currentCombinedTranscript else { return }
+                                        if draft == nil {
+                                            draft = TranscriptDraft(text: newText, segments: speechService.segments)
+                                        } else {
+                                            draft?.edit(newText)
+                                        }
+                                    }
                                 ))
                                 .font(.system(size: 13, design: .default))
                                 .lineSpacing(4)
@@ -493,7 +534,7 @@ public struct ContentView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
 
                                 if currentCombinedTranscript.isEmpty {
-                                    Text("마이크 녹음을 시작하면 화자별 실시간 음성이 텍스트로 기록됩니다...")
+                                    Text("전사 내용이 없습니다. 직접 입력할 수도 있습니다.")
                                         .font(.system(size: 12))
                                         .foregroundColor(.secondary.opacity(0.6))
                                         .padding(16)
@@ -501,6 +542,23 @@ public struct ContentView: View {
                                 }
                             }
                             .frame(minHeight: 280)
+
+                            if !speechService.currentLiveText.isEmpty {
+                                Text("말하는 중: \(speechService.currentLiveText)")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.cyan)
+                            }
+                        }
+
+                        if draft != nil {
+                            HStack {
+                                Text("직접 고친 내용이 복사, 저장, 요약에 쓰입니다. 새로 인식된 말은 끝에 추가됩니다.")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button("원문으로 되돌리기") { showingDiscardEditsConfirmation = true }
+                                    .font(.system(size: 11))
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -508,13 +566,13 @@ public struct ContentView: View {
                     // Right Card: AI Summarizer & Executive Brief
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Label("AI 핵심 요약 (Flash-Lite / Local)", systemImage: "sparkles")
+                            Label("요약", systemImage: "sparkles")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.purple)
 
                             Spacer()
 
-                            // Model Picker restricted only to Flash-Lite & cheapest options
+                            // Engine picker
                             Picker("", selection: $summarizer.selectedEngine) {
                                 ForEach(SummarizerEngine.allCases) { engine in
                                     Text(engine.rawValue).tag(engine)
@@ -540,7 +598,7 @@ public struct ContentView: View {
                                         Text("요약 분석 중...")
                                     } else {
                                         Image(systemName: "wand.and.stars")
-                                        Text("요약하기 (Flash-Lite)")
+                                        Text("요약하기")
                                     }
                                 }
                                 .font(.system(size: 12, weight: .bold))
@@ -553,7 +611,7 @@ public struct ContentView: View {
 
                             if let summary = summarizer.currentSummary {
                                 Button {
-                                    copyToClipboard(summary.formattedMarkdown)
+                                    copyToClipboard(summary)
                                 } label: {
                                     Label("마크다운 복사", systemImage: "doc.on.doc")
                                         .font(.system(size: 11))
@@ -562,55 +620,16 @@ public struct ContentView: View {
                             }
                         }
 
-                        // Token Usage Progress & Remaining Percentage Card
+                        Text(summarizer.selectedEngine.geminiModel == nil
+                             ? "이 Mac에서만 처리하며 아무것도 전송하지 않습니다."
+                             : "요약하기를 누르면 전사 내용 전체가 Google Gemini 서버로 전송됩니다.")
+                            .font(.system(size: 11))
+                            .foregroundColor(summarizer.selectedEngine.geminiModel == nil ? .secondary : .orange)
+
                         if let usage = summarizer.lastTokenUsage {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Image(systemName: "gauge.with.dots.needle.bottom.50percent")
-                                        .foregroundColor(.green)
-                                    Text("Gemini Flash-Lite 토큰 사용 현황")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundColor(.white)
-
-                                    Spacer()
-
-                                    Text("잔여 \(String(format: "%.2f", usage.remainingPercentage))% 남음")
-                                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                                        .foregroundColor(.green)
-                                }
-
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 3)
-                                            .fill(Color.white.opacity(0.1))
-                                            .frame(height: 6)
-
-                                        RoundedRectangle(cornerRadius: 3)
-                                            .fill(LinearGradient(
-                                                colors: [.green, .mint],
-                                                startPoint: .leading,
-                                                endPoint: .trailing
-                                            ))
-                                            .frame(width: max(4, geo.size.width * CGFloat(usage.remainingPercentage / 100.0)), height: 6)
-                                    }
-                                }
-                                .frame(height: 6)
-
-                                HStack {
-                                    Text("소모 토큰: \(usage.totalTokens) (입력: \(usage.promptTokens) / 생성: \(usage.candidatesTokens))")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-
-                                    Spacer()
-
-                                    Text("잔여: \(usage.remainingTokens.formatted()) / 1,048,576 토큰")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                            .padding(10)
-                            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.25), lineWidth: 1))
+                            Text("마지막 Gemini 요청: \(usage.totalTokens.formatted()) 토큰 (입력 \(usage.promptTokens.formatted()), 출력 \(usage.outputTokens.formatted()))")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary)
                         }
 
                         // Summary Display Area
@@ -622,7 +641,7 @@ public struct ContentView: View {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 12) {
                                     if let summary = summarizer.currentSummary {
-                                        Text(.init(summary.formattedMarkdown))
+                                        Text(Self.styled(summary))
                                             .font(.system(size: 13))
                                             .lineSpacing(4)
                                             .textSelection(.enabled)
@@ -631,7 +650,7 @@ public struct ContentView: View {
                                             Image(systemName: "brain.head.profile")
                                                 .font(.system(size: 32))
                                                 .foregroundColor(.purple.opacity(0.4))
-                                            Text("음성 입력 후 '요약하기'를 누르면\n화자별 발언 분리, 핵심 요약, 토큰 잔여량이 표시됩니다.")
+                                            Text("'요약하기'를 누르면\n핵심 문장, 화자별 발언, 자주 나온 단어가 표시됩니다.")
                                                 .font(.system(size: 12))
                                                 .foregroundColor(.secondary)
                                                 .multilineTextAlignment(.center)
@@ -656,7 +675,7 @@ public struct ContentView: View {
     private var settingsView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("설정 및 AI 모델 연동")
+                Text("설정")
                     .font(.system(size: 18, weight: .bold))
 
                 // Gemini API Configuration (.env integration)
@@ -664,47 +683,27 @@ public struct ContentView: View {
                     HStack {
                         Image(systemName: "key.fill")
                             .foregroundColor(.orange)
-                        Text("Google Gemini Flash-Lite API 설정")
+                        Text("Google Gemini API 키 (선택 사항)")
                             .font(.system(size: 14, weight: .bold))
                         Spacer()
-                        Text("최저가 모델 전용 ⚡")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.12), in: Capsule())
                     }
 
-                    if summarizer.isKeyFromEnv {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.shield.fill")
-                                .foregroundColor(.green)
-                            Text(".env 파일에서 보안 로드됨:")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.green)
-                            Text("AIzaSyBZ...DlR8")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.white)
-                            Spacer()
-                            Text(".gitignore 적용 완료 🔒")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(10)
-                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.3), lineWidth: 1))
-                    }
-
-                    Text("비용 최적화를 위해 가장 저렴한 최신 `gemini-flash-lite-latest` 및 `gemini-flash-latest` 모델만 사용하도록 제한되어 있습니다.")
+                    Text("Gemini로 요약할 때만 필요합니다. 키는 암호화되지 않은 상태로 이 앱의 환경설정에 저장되며, Google 서버로 요청을 보낼 때만 사용됩니다.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
-                    // API Key Anti-Tamper & Anti-Copy Protection Header
+                    if summarizer.isKeyFromEnvironment {
+                        Label("환경 변수 또는 .env 파일의 GEMINI_API_KEY를 사용 중입니다.", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundColor(.green)
+                    }
+
+                    // Lock against accidental changes
                     HStack {
                         HStack(spacing: 6) {
                             Image(systemName: isApiKeyLocked ? "lock.fill" : "lock.open.trianglebadge.exclamationmark.fill")
                                 .foregroundColor(isApiKeyLocked ? .green : .orange)
-                            Text(isApiKeyLocked ? "보안 잠금 활성화됨 (복사 및 변조 차단)" : "수정 모드 (보안 주의)")
+                            Text(isApiKeyLocked ? "잠김 (실수로 바뀌는 것을 방지)" : "수정 중")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(isApiKeyLocked ? .green : .orange)
                         }
@@ -733,16 +732,12 @@ public struct ContentView: View {
                         HStack {
                             Image(systemName: "shield.checkered")
                                 .foregroundColor(.green)
-                            Text("••••••••••••••••••••••••••••••••••••••••")
+                            Text(summarizer.geminiApiKey.isEmpty ? "키 없음" : "키 저장됨")
                                 .font(.system(size: 13, weight: .heavy, design: .monospaced))
                                 .foregroundColor(.white.opacity(0.6))
                                 .textSelection(.disabled)
 
                             Spacer()
-
-                            Text("🔒 복사/붙여넣기 불가")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.secondary)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
@@ -754,7 +749,7 @@ public struct ContentView: View {
                             SecureField("Gemini API Key 직접 입력", text: $summarizer.geminiApiKey)
                                 .textFieldStyle(.roundedBorder)
 
-                            if !summarizer.geminiApiKey.isEmpty && !summarizer.isKeyFromEnv {
+                            if !summarizer.geminiApiKey.isEmpty {
                                 Button("지우기") {
                                     summarizer.geminiApiKey = ""
                                 }
@@ -780,20 +775,20 @@ public struct ContentView: View {
                 .padding(16)
                 .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14))
 
-                // Acoustic Biometrics & Diarization Engine Info
+                // Speakers
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Image(systemName: "person.2.wave.2.fill")
                             .foregroundColor(.cyan)
-                        Text("음향 바이오메트릭스 & 화자 분리 (Acoustic Diarization)")
+                        Text("음높이로 화자 나누기")
                             .font(.system(size: 14, weight: .bold))
                     }
 
-                    Text("발화자의 기본 주파수(F0 피치)와 음색 스펙트럼 중심(Centroid)을 Accelerate vDSP를 통해 실시간 추출하여 각 화자의 성문(Voiceprint)을 학습합니다. 발언자 교대 시 음성 특징 차이를 분석하여 자동으로 화자를 분리합니다.")
+                    Text("화자마다 평균 음높이 하나만 비교합니다. 말이 잠시 멈춘 뒤 다른 화자의 평균에 가까운 목소리가 들리면 그 화자로 바꿉니다. 음높이가 비슷한 사람은 구분하지 못하며, 목소리로 신원을 확인하지 않습니다.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
-                    Toggle("스마트 음향 피치 화자 분리 활성화", isOn: $speechService.smartAcousticDiarization)
+                    Toggle("음높이로 화자 자동 전환", isOn: $speechService.switchesSpeakerByPitch)
                         .toggleStyle(.switch)
                 }
                 .padding(16)
@@ -804,15 +799,15 @@ public struct ContentView: View {
                     HStack {
                         Image(systemName: "waveform.badge.magnifyingglass")
                             .foregroundColor(.cyan)
-                        Text("기침 소리 및 배경 소음 자동 필터링 (Apple SoundAnalysis)")
+                        Text("기침, 키보드 등 소음 알림 (Apple SoundAnalysis)")
                             .font(.system(size: 14, weight: .bold))
                     }
 
-                    Text("마이크로 들어오는 기침, 재채기, 박수, 키보드 타이핑 소음을 실시간 머신러닝으로 감지하여 음성 텍스트에 오인식되지 않도록 방지합니다.")
+                    Text("녹음 중에 기침, 재채기, 박수, 타자 소리 등이 들리면 알려 줍니다. 알림만 하며 소리나 전사 내용을 바꾸지 않습니다. 분류는 이 Mac 안에서 이루어지고, 설정은 다음 녹음부터 적용됩니다.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
 
-                    Toggle("기침 및 소음 자동 배제 활성화", isOn: $classifier.enableNoiseAndCoughSuppression)
+                    Toggle("소음 알림 사용", isOn: $classifier.isDetectionEnabled)
                         .toggleStyle(.switch)
                 }
                 .padding(16)
@@ -823,31 +818,40 @@ public struct ContentView: View {
                     HStack {
                         Image(systemName: "applelogo")
                             .foregroundColor(.white)
-                        Text("로컬 Apple 음성 인식 & 자연어 분석")
+                        Text("음성 인식과 권한")
                             .font(.system(size: 14, weight: .bold))
                     }
 
-                    Text("본 앱은 Apple의 `Speech` 프레임워크와 `NaturalLanguage` 다국어 분석 파이프라인을 온디바이스에서 구동합니다. 음성 데이터가 외부로 유출되지 않으며 안전하게 실시간 처리됩니다.")
+                    Text("기본 설정에서는 이 Mac 안에서 인식할 수 있는 언어만 사용합니다. 아래를 켜면 나머지 언어도 쓸 수 있지만, 그 언어의 음성은 인식을 위해 Apple 서버로 전송됩니다. 녹음은 파일로 저장되지 않습니다.")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
+
+                    Toggle("기기 안에서 인식할 수 없으면 Apple 서버 사용 허용", isOn: $speechService.allowsServerRecognition)
+                        .toggleStyle(.switch)
+
+                    if let onDevice = speechService.recognizesOnDevice {
+                        Text(onDevice ? "현재 녹음: 이 Mac에서 인식 중" : "현재 녹음: Apple 서버에서 인식 중")
+                            .font(.system(size: 12))
+                            .foregroundColor(onDevice ? .green : .orange)
+                    }
 
                     HStack(spacing: 20) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("마이크 권한 상태")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
-                            Text("활성화됨")
+                            Text(speechService.microphoneAuthorization == .authorized ? "승인됨" : "승인되지 않음")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.green)
+                                .foregroundColor(speechService.microphoneAuthorization == .authorized ? .green : .yellow)
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("음성 인식 권한 상태")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
-                            Text(speechService.authorizationStatus == .authorized ? "승인됨" : "확인 필요")
+                            Text(speechService.speechAuthorization == .authorized ? "승인됨" : "승인되지 않음")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(speechService.authorizationStatus == .authorized ? .green : .yellow)
+                                .foregroundColor(speechService.speechAuthorization == .authorized ? .green : .yellow)
                         }
                     }
                 }
@@ -856,14 +860,23 @@ public struct ContentView: View {
             }
             .padding(24)
         }
+        .onAppear { speechService.refreshAuthorization() }
     }
 
     // MARK: - Helpers
-    private var currentCombinedTranscript: String {
-        if !editableTranscript.isEmpty {
-            return editableTranscript
+    /// Shows bold and code spans of a summary. Links are taken out: they could come from the
+    /// transcript or the model and lead anywhere.
+    private static func styled(_ markdown: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        guard var text = try? AttributedString(markdown: markdown, options: options) else {
+            return AttributedString(markdown)
         }
-        return speechService.fullTranscript
+        for run in text.runs where run.link != nil { text[run.range].link = nil }
+        return text
+    }
+
+    private var currentCombinedTranscript: String {
+        draft?.text ?? TranscriptFormat.render(speechService.segments)
     }
 
     private func speakerColor(_ id: Int) -> Color {
@@ -875,15 +888,9 @@ public struct ContentView: View {
         }
     }
 
-    private func formatTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "mm:ss"
-        return formatter.string(from: date)
-    }
-
     private func toggleRecording() {
         if speechService.isTranscribing {
-            speechService.stopTranscription(audioEngine: audioEngine)
+            speechService.stopTranscription()
         } else {
             Task {
                 do {
@@ -906,6 +913,24 @@ public struct ContentView: View {
                 showingCopiedToast = false
             }
         }
+    }
+}
+
+private struct PlainTextFile: FileDocument {
+    static let readableContentTypes: [UTType] = [.plainText]
+    let text: String
+
+    init(text: String) { self.text = text }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents, let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.text = text
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 }
 

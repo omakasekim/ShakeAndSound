@@ -303,10 +303,17 @@ nonisolated public struct MotionKinematicsEngine: Sendable {
         var peakRatio = 0.5
         var triggeredCount = 0
         var lastFrame: MotionKinematicFrame?
+        var frames: [MotionKinematicFrame] = []
+        frames.reserveCapacity(samples.count)
+        var peakIndex = 0
 
-        for sample in samples {
+        for (index, sample) in samples.enumerated() {
             let frame = ingest(rawAccelerationMg: sample, dt: safeDt)
-            peakPGA = max(peakPGA, frame.dynamicMagnitudeMg)
+            if frame.dynamicMagnitudeMg > peakPGA {
+                peakPGA = frame.dynamicMagnitudeMg
+                peakIndex = index
+            }
+            frames.append(frame)
             sumSq += frame.dynamicMagnitudeMg * frame.dynamicMagnitudeMg
             peakJerk = max(peakJerk, frame.jerkMagnitudeMgPerSec)
             peakRatio = max(peakRatio, frame.staLtaRatio)
@@ -315,6 +322,11 @@ nonisolated public struct MotionKinematicsEngine: Sendable {
             }
             lastFrame = frame
         }
+
+        // Pattern and frequency describe the window around the strongest motion. The last window of
+        // a long trace may lie long after the event and would report "idle".
+        let describedIndex = min(samples.count - 1, max(config.windowCapacity - 1, peakIndex + config.windowCapacity / 2))
+        let described = frames[describedIndex]
 
         let rms = sqrt(sumSq / Double(samples.count))
         let crest = peakPGA / max(0.05, rms)
@@ -328,10 +340,10 @@ nonisolated public struct MotionKinematicsEngine: Sendable {
             peakJerkMgPerSec: peakJerk,
             peakStaLtaRatio: peakRatio,
             cumulativeAriasIntensityMmPerSec: cumulativeAriasIntensity,
-            dominantFrequencyHz: lastFrame?.dominantFrequencyHz ?? 0.0,
-            zeroCrossingRateHz: lastFrame?.zeroCrossingRateHz ?? 0.0,
+            dominantFrequencyHz: described.dominantFrequencyHz,
+            zeroCrossingRateHz: described.zeroCrossingRateHz,
             crestFactor: crest,
-            dominantPattern: lastFrame?.pattern ?? .idle,
+            dominantPattern: described.pattern,
             triggeredSampleCount: triggeredCount
         )
     }

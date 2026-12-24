@@ -104,7 +104,8 @@ nonisolated public enum TempoHapticCurveEngine {
         }
     }
 
-    /// Standard IEC 61672 A-weighting normalized linear gain around 1 kHz.
+    /// A-weighting (the IEC 61672 formula) as linear gain relative to 1 kHz, limited to 0.1 ... 1.5.
+    /// The lower limit applies below about 95 Hz, where the standard asks for less than -20 dB.
     public static func aWeightingLinearGain(frequencyHz: Double) -> Double {
         guard frequencyHz.isFinite && frequencyHz > 10.0 else { return 0.25 }
         let f2 = frequencyHz * frequencyHz
@@ -262,9 +263,14 @@ nonisolated public enum TempoHapticCurveEngine {
             guard ioi > 0.05 else { continue }
             rawIntervals.append(ioi)
             var bpm = 60.0 / ioi
-            while bpm < minBPM && bpm > 5.0 { bpm *= 2.0 }
-            while bpm > maxBPM && bpm < 2000.0 { bpm *= 0.5 }
-            if bpm >= minBPM && bpm <= maxBPM {
+            // Onsets are only known to within one frame. An interval that fits the range within
+            // that error must not be halved or doubled (220 BPM would become 110 BPM).
+            let tolerance = min(0.1, dt / ioi)
+            let lowest = minBPM * (1.0 - tolerance)
+            let highest = maxBPM * (1.0 + tolerance)
+            while bpm < lowest && bpm > 5.0 { bpm *= 2.0 }
+            while bpm > highest && bpm < 2000.0 { bpm *= 0.5 }
+            if bpm >= lowest && bpm <= highest {
                 candidateBPMs.append(bpm)
             }
         }
@@ -283,7 +289,7 @@ nonisolated public enum TempoHapticCurveEngine {
         let sortedBPMs = candidateBPMs.sorted()
         let medianBPM = sortedBPMs[sortedBPMs.count / 2]
         let inliers = sortedBPMs.filter { abs($0 - medianBPM) <= max(4.0, medianBPM * 0.08) }
-        let estimatedBPM = inliers.reduce(0.0, +) / Double(inliers.count)
+        let estimatedBPM = min(maxBPM, max(minBPM, inliers.reduce(0.0, +) / Double(inliers.count)))
         let meanIOI = 60.0 / estimatedBPM
 
         // Compute tempo stability confidence [0, 1]

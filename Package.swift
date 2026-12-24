@@ -36,6 +36,10 @@ let package = Package(
             sources: [
                 "MotionKinematicsEngine.swift",
                 "ProceduralAudioSynthesizer.swift",
+                "SpectrumAnalyzer.swift",
+                "TranscriptModel.swift",
+                "LocalSummarizer.swift",
+                "GeminiRequest.swift",
                 "TempoHapticCurveEngine.swift",
                 "ShakeAndSoundTelemetry.swift"
             ]

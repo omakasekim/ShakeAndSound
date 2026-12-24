@@ -2,6 +2,44 @@
 
 All notable changes to `ShakeAndSound` are documented in this file.
 
+## [Unreleased]
+
+### Security and privacy
+- The Xcode project copied `ShakeAndSound/Resources/.env`, and with it a Gemini API key, into every built app. The file is now excluded and the bundle is no longer searched for a key. Enter the key once in Settings or set `GEMINI_API_KEY`.
+- Removed a partial API key and personal file paths from the source.
+- The Gemini key is sent in a header instead of the URL.
+- The app said that no audio leaves the Mac without making sure of it. Speech is now recognized on the device; Apple's servers are only used after opting in.
+- Summaries start with the on-device engine. The app says when a transcript will be sent to Google.
+- Permission texts name everything the microphone is used for. The settings show the real microphone permission instead of a fixed "active".
+
+### Fixed
+- Text already committed after a pause was repeated in the next segment. Transcription stopped silently when a recognition task ended or failed; it is now restarted, or the recording stops with a message.
+- After an edit in the text view, newly recognized speech was invisible and missing from copies and summaries.
+- The audio thread read main-actor state, and sound classification ran on the main thread. Both now run on a queue of their own.
+- A second click while a permission was pending started a second recording. A failed start left the microphone tap installed. Unplugging the microphone left the app "recording" nothing.
+- Pitch: 800 to 1000 Hz was reported an octave too low, tones above 1 kHz as subharmonics and 60 Hz as 1000 Hz.
+- The "16-band spectrum" was the level of 16 consecutive time slices. It is now an FFT spectrum, and `spectralCentroid` is in Hz.
+- The limiter dropped from 0.95 to 0.74 as soon as a sample exceeded 0.95, which distorted loud audio.
+- Tones above half the sample rate were synthesized as other tones; they are now silent, and the CLI refuses them.
+- `estimateTempo` halved tempos close to its upper limit (220 BPM was reported as 111 BPM).
+- `analyzeTrace` described the last window, so long traces with a tap were reported as idle. Traces are no longer cut to 2048 samples or extended to 16.
+- The on-device summary listed the time of day as each speaker's words and counted headers as speech. It called Korean text "neutral", for which macOS has no sentiment model.
+- Gemini answers in several parts were cut to the first part; truncated and refused answers were not recognized as such.
+- Snoring and clapping were never reported because of wrong classifier labels.
+- The seismogram export invented a trace when there was no data.
+- Sidebar text was black on dark in the light appearance; the style picker ran out of its frame.
+
+### Changed
+- Coughs and typing were said to be "blocked" but never were. The app now says that it only points them out.
+- The seismograph no longer adds random noise and no longer labels input activity as milligravity.
+- Transcript times show hours, minutes and seconds.
+- `synth --output` does not replace an existing file without `--force`.
+- README and app texts rewritten to match what the code does.
+
+### Added
+- Saving the transcript to a file; a question before clearing it or quitting with one.
+- 28 tests (51 in total) with expected values worked out from the input.
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed

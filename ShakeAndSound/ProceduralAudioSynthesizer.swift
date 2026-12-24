@@ -111,7 +111,9 @@ nonisolated public struct AcousticSignalAnalysis: Codable, Equatable, Sendable {
     public let rmsPower: Float
     public let decibelsFS: Float
     public let normalizedLevel: Float
+    /// 16 logarithmic bands from 50 Hz to 16 kHz (or half the sample rate), see `SpectrumAnalyzer`.
     public let frequencyBands: [Float]
+    /// Power-weighted mean frequency in Hz; 0 for silence.
     public let spectralCentroid: Float
     public let zeroCrossingRateHz: Float
     public let fundamentalPitchHz: Float
@@ -231,7 +233,11 @@ nonisolated public enum ProceduralAudioSynthesizer {
                     rawSample = sin(phase + voice.fmModulationIndex * modSignal)
                 }
 
-                output[i] += rawSample * voice.amplitude * env
+                // A tone at or above half the sample rate cannot be represented; it would sound
+                // as a different, lower tone.
+                if voice.waveform == .whiteNoise || instFreq < sampleRate / 2.0 {
+                    output[i] += rawSample * voice.amplitude * env
+                }
                 phase += 2.0 * Double.pi * instFreq * dt
                 if phase > 2.0 * Double.pi * 1024.0 {
                     phase = phase.truncatingRemainder(dividingBy: 2.0 * Double.pi)
@@ -240,15 +246,18 @@ nonisolated public enum ProceduralAudioSynthesizer {
             }
         }
 
-        // Apply master gain and soft-clipping limiter into [-1.0, 1.0]
-        return output.map { sample in
-            let scaled = sample * safeMasterGain
-            guard scaled.isFinite else { return 0.0 }
-            if abs(scaled) > 0.95 {
-                return Float(tanh(scaled))
-            }
-            return Float(min(1.0, max(-1.0, scaled)))
-        }
+        return output.map { Float(softLimit($0 * safeMasterGain)) }
+    }
+
+    /// Limits a sample to [-1, 1]. Values up to the knee pass unchanged; above it a `tanh` curve
+    /// continues with the same value and slope, so the waveform has no jump at the knee.
+    static func softLimit(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.0 }
+        let knee = 0.9
+        let magnitude = abs(value)
+        guard magnitude > knee else { return value }
+        let limited = knee + (1.0 - knee) * tanh((magnitude - knee) / (1.0 - knee))
+        return value < 0.0 ? -limited : limited
     }
 
     public static func sonifySeismicTrace(
@@ -313,7 +322,6 @@ nonisolated public enum ProceduralAudioSynthesizer {
         samples: [Float],
         sampleRate: Double = 48_000.0
     ) -> AcousticSignalAnalysis {
-        let bandCount = 16
         let isSampleRateValid = sampleRate.isFinite && sampleRate > 0.0 && sampleRate <= 384_000.0
         guard !samples.isEmpty, isSampleRateValid else {
             return AcousticSignalAnalysis(
@@ -322,8 +330,8 @@ nonisolated public enum ProceduralAudioSynthesizer {
                 rmsPower: 0.0,
                 decibelsFS: -60.0,
                 normalizedLevel: 0.0,
-                frequencyBands: Array(repeating: 0.02, count: bandCount),
-                spectralCentroid: 1.0,
+                frequencyBands: Array(repeating: SpectrumAnalyzer.bandFloor, count: SpectrumAnalyzer.bandCount),
+                spectralCentroid: 0.0,
                 zeroCrossingRateHz: 0.0,
                 fundamentalPitchHz: 0.0,
                 isVoiceActive: false
@@ -347,29 +355,8 @@ nonisolated public enum ProceduralAudioSynthesizer {
         let db = 20.0 * log10(max(rms, 0.00001))
         let normalizedLevel = max(0.0, min(1.0, (db - minDb) / (0.0 - minDb)))
 
-        // 2. 16-band energy profile & spectral centroid
-        var bands = [Float](repeating: 0.02, count: bandCount)
-        let chunkSize = max(1, frameLength / bandCount)
-        var weightedSum: Float = 0.0
-        var totalEnergy: Float = 0.0
-
-        sanitized.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            for b in 0..<bandCount {
-                let start = b * chunkSize
-                let end = min(frameLength, start + chunkSize)
-                if start < end {
-                    var bandRms: Float = 0.0
-                    vDSP_rmsqv(base.advanced(by: start), 1, &bandRms, vDSP_Length(end - start))
-                    let bandDb = 20.0 * log10(max(bandRms, 0.0001))
-                    let bandNorm = max(0.02, min(1.0, (bandDb + 55.0) / 55.0))
-                    bands[b] = bandNorm
-                    weightedSum += Float(b + 1) * bandNorm
-                    totalEnergy += bandNorm
-                }
-            }
-        }
-        let centroid = totalEnergy > 0.0 ? (weightedSum / totalEnergy) : 1.0
+        // 2. FFT spectrum: 16 logarithmic bands and centroid in Hz
+        let spectrum = SpectrumAnalyzer.analyze(samples: sanitized, sampleRate: sampleRate)
 
         // 3. Zero-crossing rate (Hz)
         var zcCount = 0
@@ -404,14 +391,16 @@ nonisolated public enum ProceduralAudioSynthesizer {
             rmsPower: rms,
             decibelsFS: db,
             normalizedLevel: normalizedLevel,
-            frequencyBands: bands,
-            spectralCentroid: centroid,
+            frequencyBands: spectrum.bands,
+            spectralCentroid: spectrum.centroidHz,
             zeroCrossingRateHz: zcrHz,
             fundamentalPitchHz: pitchHz,
             isVoiceActive: isVoice
         )
     }
 
+    /// Fundamental frequency between 65 Hz and 1 kHz, or 0 if there is none. Short buffers raise the
+    /// lower limit: the buffer must hold at least two periods.
     public static func estimateFundamentalPitch(
         channelData: UnsafePointer<Float>,
         frameLength: Int,
@@ -432,55 +421,41 @@ nonisolated public enum ProceduralAudioSynthesizer {
         vDSP_svesq(channelData, 1, &energy0, vDSP_Length(windowLen))
         guard energy0 > 0.0005 else { return 0.0 }
 
-        var correlations = [Float](repeating: 0.0, count: maxLag + 2)
-        for lag in minLag...min(maxLag + 1, frameLength - windowLen) {
+        // Correlation for every lag from 1, normalized by the energy of both windows so that a
+        // rising or falling level does not favour long or short lags.
+        let lastLag = min(maxLag + 1, frameLength - windowLen)
+        guard lastLag > minLag else { return 0.0 }
+        var correlations = [Float](repeating: 0.0, count: lastLag + 1)
+        correlations[0] = 1.0
+        var energyAtLag = Double(energy0)
+        for lag in 1...lastLag {
+            let leaving = Double(channelData[lag - 1])
+            let entering = Double(channelData[lag + windowLen - 1])
+            energyAtLag = max(0.0, energyAtLag - leaving * leaving + entering * entering)
             var corr: Float = 0.0
             vDSP_dotpr(channelData, 1, channelData.advanced(by: lag), 1, &corr, vDSP_Length(windowLen))
-            correlations[lag] = corr / energy0
+            let norm = (Double(energy0) * energyAtLag).squareRoot()
+            correlations[lag] = norm > 1e-9 ? Float(Double(corr) / norm) : 0.0
         }
 
-        // Find the first strong local peak after the initial zero-lag descent to avoid sub-harmonic octave halving
-        var passedZeroDescent = false
-        for lag in minLag...maxLag {
-            if correlations[lag] < 0.15 {
-                passedZeroDescent = true
-                break
-            }
-        }
+        // Every signal resembles itself at tiny lags. A period can only show up after the
+        // correlation has dropped once; without a drop there is no pitch in range.
+        guard let descent = (1...lastLag).first(where: { correlations[$0] < 0.15 }) else { return 0.0 }
 
-        var globalMaxCorr: Float = 0.0
-        var globalBestLag = 0
-        let searchStart = minLag
-        for lag in searchStart...maxLag {
-            if correlations[lag] > globalMaxCorr {
-                globalMaxCorr = correlations[lag]
-                globalBestLag = lag
-            }
+        // Only true local peaks count: the largest value at the end of the range is not a period.
+        var peaks: [Int] = []
+        for lag in max(2, descent)..<lastLag
+        where correlations[lag] >= correlations[lag - 1] && correlations[lag] > correlations[lag + 1] {
+            peaks.append(lag)
         }
+        guard let strongest = peaks.map({ correlations[$0] }).max(), strongest > 0.28 else { return 0.0 }
 
-        guard globalMaxCorr > 0.28, globalBestLag > 0 else { return 0.0 }
-
-        // Pick first local peak reaching at least 88% of global maximum after initial descent
-        var chosenLag = globalBestLag
-        if passedZeroDescent {
-            var inNegativeOrLow = false
-            for lag in minLag..<maxLag {
-                if correlations[lag] < 0.15 {
-                    inNegativeOrLow = true
-                }
-                if inNegativeOrLow &&
-                    correlations[lag] >= globalMaxCorr * 0.88 &&
-                    correlations[lag] >= correlations[lag - 1] &&
-                    correlations[lag] >= correlations[lag + 1] {
-                    chosenLag = lag
-                    break
-                }
-            }
-        }
+        // The first strong peak is the period; later ones are its multiples (octave errors).
+        guard let chosenLag = peaks.first(where: { correlations[$0] >= strongest * 0.88 }) else { return 0.0 }
 
         // Parabolic interpolation around chosenLag for sub-sample frequency precision
         var refinedLag = Double(chosenLag)
-        if chosenLag > minLag && chosenLag < maxLag {
+        if chosenLag > 1 && chosenLag < lastLag {
             let y1 = Double(correlations[chosenLag - 1])
             let y2 = Double(correlations[chosenLag])
             let y3 = Double(correlations[chosenLag + 1])
@@ -493,7 +468,10 @@ nonisolated public enum ProceduralAudioSynthesizer {
             }
         }
 
-        return Float(sampleRate / refinedLag)
+        // A tone above the range is reported as "no pitch", not as one of its subharmonics.
+        let pitch = sampleRate / refinedLag
+        guard pitch >= minFreq * 0.99, pitch <= maxFreq * 1.01 else { return 0.0 }
+        return Float(pitch)
     }
 }
 

@@ -1,136 +1,149 @@
 import Foundation
 import SoundAnalysis
-@preconcurrency import AVFoundation
+import AVFoundation
 import Combine
 
-public struct SoundEvent: Identifiable, Sendable {
+nonisolated public struct SoundEvent: Identifiable, Sendable {
     public let id = UUID()
     public let timestamp = Date()
     public let label: String
     public let confidence: Double
-    public let isFiltered: Bool
 }
 
-/// Helper class conforming to SNResultsObserving on background queues
-private final class SoundAnalysisObserver: NSObject, SNResultsObserving, @unchecked Sendable {
+/// Receives classification results on the analysis queue.
+nonisolated private final class SoundAnalysisObserver: NSObject, SNResultsObserving, @unchecked Sendable {
     private let onClassification: @Sendable (String, Double) -> Void
+    private let onFailure: @Sendable (String) -> Void
 
-    init(onClassification: @escaping @Sendable (String, Double) -> Void) {
+    init(
+        onClassification: @escaping @Sendable (String, Double) -> Void,
+        onFailure: @escaping @Sendable (String) -> Void
+    ) {
         self.onClassification = onClassification
+        self.onFailure = onFailure
         super.init()
     }
 
     func request(_ request: SNRequest, didProduce result: SNResult) {
-        guard let classificationResult = result as? SNClassificationResult,
-              let topClassification = classificationResult.classifications.first else { return }
-        onClassification(topClassification.identifier.lowercased(), Double(topClassification.confidence))
+        guard let top = (result as? SNClassificationResult)?.classifications.first else { return }
+        onClassification(top.identifier, Double(top.confidence))
     }
 
-    func request(_ request: SNRequest, didFailWithError error: Error) {}
-    func requestDidComplete(_ request: SNRequest) {}
+    func request(_ request: SNRequest, didFailWithError error: Error) {
+        onFailure(error.localizedDescription)
+    }
 }
 
+/// One sound analysis of one recording. Everything here runs on the serial analysis queue of
+/// `AudioTapPipeline`, never on the main thread.
+nonisolated final class SoundAnalysisSession {
+    private let analyzer: SNAudioStreamAnalyzer
+    private let observer: SoundAnalysisObserver
+    private var framePosition: AVAudioFramePosition = 0
+
+    fileprivate init(format: AVAudioFormat, observer: SoundAnalysisObserver) throws {
+        self.analyzer = SNAudioStreamAnalyzer(format: format)
+        self.observer = observer
+        try analyzer.add(SNClassifySoundRequest(classifierIdentifier: .version1), withObserver: observer)
+    }
+
+    func analyze(_ buffer: AVAudioPCMBuffer) {
+        analyzer.analyze(buffer, atAudioFramePosition: framePosition)
+        framePosition += AVAudioFramePosition(buffer.frameLength)
+    }
+}
+
+/// Names the sounds that Apple's sound classifier hears and points out coughs, typing and similar
+/// noises. It only reports them. The classifier looks at windows of three seconds, so a noise is
+/// known too late to be cut out without also cutting out speech.
 @MainActor
 public final class AudioClassifierService: ObservableObject {
     public static let shared = AudioClassifierService()
 
-    @Published public private(set) var currentSoundLabel: String = "정상 음성 대기"
-    @Published public private(set) var isNoiseOrCoughDetected: Bool = false
-    @Published public private(set) var filteredEvents: [SoundEvent] = []
-    @Published public var enableNoiseAndCoughSuppression: Bool = true
-    @Published public var suppressionSensitivity: Double = 0.50
+    @Published public private(set) var currentSoundLabel: String = "대기"
+    @Published public private(set) var isNoiseDetected: Bool = false
+    @Published public private(set) var noiseEvents: [SoundEvent] = []
+    @Published public private(set) var errorMessage: String? = nil
+    /// Takes effect with the next recording.
+    @Published public var isDetectionEnabled: Bool = true
 
-    private var streamAnalyzer: SNAudioStreamAnalyzer?
-    private var currentFramePosition: AVAudioFramePosition = 0
-    private var observer: SoundAnalysisObserver?
+    private let minimumConfidence = 0.5
+    private var noiseResetTask: Task<Void, Never>?
+    private var sessionNumber = 0
 
-    private static let filteredSoundLabels: Set<String> = [
-        "cough", "throat_clearing", "sneeze", "snort", "gasp",
-        "applause", "laughter", "cheering",
-        "typing", "computer_keyboard", "mouse_click",
-        "pant", "snore", "groan", "sigh"
+    /// Identifiers of the `.version1` classifier that count as noise, with their display names.
+    private static let noiseNames: [String: String] = [
+        "cough": "기침",
+        "sneeze": "재채기",
+        "gasp": "헐떡임",
+        "sigh": "한숨",
+        "snoring": "코골이",
+        "laughter": "웃음",
+        "applause": "박수갈채",
+        "clapping": "손뼉",
+        "cheering": "환호",
+        "typing": "타자",
+        "typing_computer_keyboard": "키보드",
+        "click": "딸깍 소리"
     ]
 
     public init() {}
 
-    public func prepareAnalyzer(format: AVAudioFormat) {
-        currentFramePosition = 0
-        let analyzer = SNAudioStreamAnalyzer(format: format)
+    /// Creates the analysis for a new recording, or nil if detection is off or unavailable.
+    func makeSession(format: AVAudioFormat) -> SoundAnalysisSession? {
+        reset()
+        guard isDetectionEnabled else { return nil }
 
-        let obs = SoundAnalysisObserver { [weak self] label, confidence in
-            Task { @MainActor [weak self] in
-                self?.handleDetectedSound(label: label, confidence: confidence)
+        let number = sessionNumber
+        let observer = SoundAnalysisObserver(
+            onClassification: { [weak self] identifier, confidence in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionNumber == number else { return }
+                    self.handle(identifier: identifier, confidence: confidence)
+                }
+            },
+            onFailure: { [weak self] message in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionNumber == number else { return }
+                    self.errorMessage = "소리 분류가 중단되었습니다: \(message)"
+                }
             }
-        }
-        self.observer = obs
-
+        )
         do {
-            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
-            try analyzer.add(request, withObserver: obs)
-            self.streamAnalyzer = analyzer
+            return try SoundAnalysisSession(format: format, observer: observer)
         } catch {
-            print("Failed to initialize sound classifier: \(error)")
+            errorMessage = "소리 분류를 시작할 수 없습니다: \(error.localizedDescription)"
+            return nil
         }
-    }
-
-    public func analyzeBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard enableNoiseAndCoughSuppression, let analyzer = streamAnalyzer else { return }
-        let pos = currentFramePosition
-        currentFramePosition += AVAudioFramePosition(buffer.frameLength)
-        analyzer.analyze(buffer, atAudioFramePosition: pos)
     }
 
     public func reset() {
-        currentFramePosition = 0
+        sessionNumber += 1
+        noiseResetTask?.cancel()
+        noiseResetTask = nil
         currentSoundLabel = "대기"
-        isNoiseOrCoughDetected = false
-        streamAnalyzer = nil
-        observer = nil
+        isNoiseDetected = false
+        errorMessage = nil
     }
 
-    public func shouldSuppressAudio() -> Bool {
-        return enableNoiseAndCoughSuppression && isNoiseOrCoughDetected
-    }
+    private func handle(identifier: String, confidence: Double) {
+        guard confidence >= minimumConfidence else { return }
 
-    private func handleDetectedSound(label: String, confidence: Double) {
-        let isUnwantedNoise = Self.filteredSoundLabels.contains(where: { label.contains($0) })
-        let isSignificant = confidence >= suppressionSensitivity
+        if let name = Self.noiseNames[identifier] {
+            isNoiseDetected = true
+            currentSoundLabel = "\(name) (\(Int(confidence * 100))%)"
+            noiseEvents.insert(SoundEvent(label: name, confidence: confidence), at: 0)
+            if noiseEvents.count > 20 { noiseEvents.removeLast() }
 
-        if isUnwantedNoise && isSignificant {
-            self.isNoiseOrCoughDetected = true
-            let localizedName = self.localizeSoundLabel(label)
-            self.currentSoundLabel = "\(localizedName) (차단됨 🔇)"
-
-            let event = SoundEvent(
-                label: localizedName,
-                confidence: confidence,
-                isFiltered: true
-            )
-            self.filteredEvents.insert(event, at: 0)
-            if self.filteredEvents.count > 20 {
-                self.filteredEvents.removeLast()
+            // A later noise extends the notice; the timer of the earlier one must not end it.
+            noiseResetTask?.cancel()
+            noiseResetTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                self?.isNoiseDetected = false
             }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.isNoiseOrCoughDetected = false
-                self?.currentSoundLabel = "음성 입력 감지 중"
-            }
-        } else if !self.isNoiseOrCoughDetected {
-            self.currentSoundLabel = "선명한 음성 (Speech)"
-        }
-    }
-
-    private func localizeSoundLabel(_ identifier: String) -> String {
-        switch identifier {
-        case let s where s.contains("cough"): return "기침 소리"
-        case let s where s.contains("throat_clearing"): return "목 가다듬는 소리"
-        case let s where s.contains("sneeze"): return "재채기 소리"
-        case let s where s.contains("laughter"): return "웃음소리"
-        case let s where s.contains("applause"): return "박수 소리"
-        case let s where s.contains("typing") || s.contains("keyboard"): return "키보드 소음"
-        case let s where s.contains("mouse_click"): return "마우스 클릭음"
-        case let s where s.contains("snore"): return "코골이 소리"
-        default: return "배경 소음 (\(identifier))"
+        } else if !isNoiseDetected {
+            currentSoundLabel = identifier == "speech" ? "말소리" : identifier.replacingOccurrences(of: "_", with: " ")
         }
     }
 }

@@ -10,9 +10,22 @@
 		000000000000000000000120 /* ShakeAndSound.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ShakeAndSound.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		000000000000000150000000 /* Exceptions for "ShakeAndSound" folder in "ShakeAndSound" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Resources/.env,
+			);
+			target = 000000000000000100000000 /* ShakeAndSound */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		000000000000000000000010 /* ShakeAndSound */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				000000000000000150000000 /* Exceptions for "ShakeAndSound" folder in "ShakeAndSound" target */,
+			);
 			path = ShakeAndSound;
 			sourceTree = "<group>";
 		};
@@ -265,10 +278,10 @@
 				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
-				ENABLE_USER_SELECTED_FILES = readonly;
+				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "음성을 텍스트로 변환하고 음성 파동을 시각화하기 위해 마이크 권한이 필요합니다.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "마이크로 입력된 음성을 텍스트로 인식하고 요약하기 위해 음성 인식 권한이 필요합니다.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "녹음을 시작하면 마이크 소리로 음성을 글로 옮기고, 소리 크기·주파수·음높이를 표시하고, 소리 종류를 분류하고, 음높이로 화자를 나눕니다. 음성은 파일로 저장하지 않습니다.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "녹음한 음성을 글로 옮깁니다. 기본적으로 이 Mac 안에서만 인식합니다. 설정에서 서버 인식을 허용하면, 기기 안에서 인식할 수 없는 언어의 음성은 Apple 서버로 전송됩니다.";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -315,10 +328,10 @@
 				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
-				ENABLE_USER_SELECTED_FILES = readonly;
+				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSMicrophoneUsageDescription = "음성을 텍스트로 변환하고 음성 파동을 시각화하기 위해 마이크 권한이 필요합니다.";
-				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "마이크로 입력된 음성을 텍스트로 인식하고 요약하기 위해 음성 인식 권한이 필요합니다.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "녹음을 시작하면 마이크 소리로 음성을 글로 옮기고, 소리 크기·주파수·음높이를 표시하고, 소리 종류를 분류하고, 음높이로 화자를 나눕니다. 음성은 파일로 저장하지 않습니다.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "녹음한 음성을 글로 옮깁니다. 기본적으로 이 Mac 안에서만 인식합니다. 설정에서 서버 인식을 허용하면, 기기 안에서 인식할 수 없는 언어의 음성은 Apple 서버로 전송됩니다.";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;

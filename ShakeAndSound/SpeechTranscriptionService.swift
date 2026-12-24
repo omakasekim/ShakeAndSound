@@ -4,53 +4,19 @@ import NaturalLanguage
 import AVFoundation
 import Combine
 
-public struct TranscriptionSegment: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let timestamp: Date
-    public let text: String
-    public let speakerId: Int
-    public let speakerName: String
-    public let detectedLanguage: String
-    public let speakerPitchHz: Float?
-    public let acousticLabel: String?
-
-    public init(
-        id: UUID = UUID(),
-        timestamp: Date = Date(),
-        text: String,
-        speakerId: Int = 1,
-        speakerName: String = "화자 1",
-        detectedLanguage: String = "🇰🇷 한국어",
-        speakerPitchHz: Float? = nil,
-        acousticLabel: String? = nil
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.text = text
-        self.speakerId = speakerId
-        self.speakerName = speakerName
-        self.detectedLanguage = detectedLanguage
-        self.speakerPitchHz = speakerPitchHz
-        self.acousticLabel = acousticLabel
-    }
-}
-
-public struct VoiceBiometricProfile: Sendable, Identifiable {
+/// The average pitch heard while a speaker was selected. Not a voiceprint: people with a similar
+/// pitch cannot be told apart.
+nonisolated public struct SpeakerPitchProfile: Sendable, Identifiable {
     public let id: Int // 1, 2, 3
-    public var name: String
     public var averagePitchHz: Float
-    public var sampleCount: Int
+    public var sampleCount: Int = 0
 
     public var pitchDescription: String {
-        guard averagePitchHz > 0 else { return "음성 프로필 대기 중" }
+        guard sampleCount > 0 else { return "기준값 \(Int(averagePitchHz)) Hz" }
         let hz = Int(averagePitchHz)
-        if averagePitchHz < 140 {
-            return "\(hz) Hz • 굵은 저음"
-        } else if averagePitchHz < 195 {
-            return "\(hz) Hz • 표준 중음"
-        } else {
-            return "\(hz) Hz • 밝은 고음"
-        }
+        if averagePitchHz < 140 { return "\(hz) Hz, 낮은 음" }
+        if averagePitchHz < 195 { return "\(hz) Hz, 중간 음" }
+        return "\(hz) Hz, 높은 음"
     }
 }
 
@@ -75,7 +41,7 @@ public enum SupportedLocale: String, CaseIterable, Identifiable {
         case .spanish: return "🇪🇸 Español (Spanish)"
         case .french: return "🇫🇷 Français (French)"
         case .german: return "🇩🇪 Deutsch (German)"
-        case .auto: return "🌐 다국어 스마트 자동 감지"
+        case .auto: return "🌐 한국어 인식 + 언어 표시"
         }
     }
 
@@ -93,342 +59,321 @@ public final class SpeechTranscriptionService: ObservableObject {
 
     // MARK: - Published State
     @Published public private(set) var isTranscribing: Bool = false
+    @Published public private(set) var isStarting: Bool = false
     @Published public private(set) var currentLiveText: String = ""
-    @Published public private(set) var committedText: String = ""
     @Published public private(set) var segments: [TranscriptionSegment] = []
-    @Published public private(set) var detectedLanguageCode: String? = "ko-KR"
-    @Published public private(set) var detectedLanguageDisplayName: String = "🇰🇷 한국어 (고정)"
-    @Published public private(set) var detectedLanguageConfidence: Double = 1.0
-    @Published public var selectedLocale: SupportedLocale = .korean {
-        didSet {
-            updateLanguageDisplay()
-        }
-    }
+    @Published public private(set) var detectedLanguageDisplayName: String = ""
+    @Published public private(set) var selectedLocale: SupportedLocale = .korean
     @Published public var errorMessage: String? = nil
-    @Published public private(set) var authorizationStatus: SFSpeechRecognizerAuthorizationStatus = .notDetermined
+    @Published public private(set) var speechAuthorization: SFSpeechRecognizerAuthorizationStatus
+    @Published public private(set) var microphoneAuthorization: AVAuthorizationStatus
 
-    // MARK: - Voice Biometrics & Smart Diarization
-    @Published public var currentSpeakerId: Int = 1
-    @Published public var speakerNames: [Int: String] = [
-        1: "화자 1",
-        2: "화자 2",
-        3: "화자 3"
-    ]
-    @Published public var biometricProfiles: [Int: VoiceBiometricProfile] = [
-        1: VoiceBiometricProfile(id: 1, name: "화자 1", averagePitchHz: 125, sampleCount: 0),
-        2: VoiceBiometricProfile(id: 2, name: "화자 2", averagePitchHz: 215, sampleCount: 0),
-        3: VoiceBiometricProfile(id: 3, name: "화자 3", averagePitchHz: 170, sampleCount: 0)
-    ]
-    @Published public var currentLivePitchHz: Float = 0.0
-    @Published public var smartAcousticDiarization: Bool = true
-    @Published public var autoSpeakerSwitchOnPause: Bool = true
+    /// Without this permission only languages that macOS can recognize on this Mac are available.
+    /// With it, macOS may send the recorded audio to Apple for the other languages.
+    @Published public var allowsServerRecognition: Bool {
+        didSet { UserDefaults.standard.set(allowsServerRecognition, forKey: Self.serverRecognitionKey) }
+    }
+    /// Where the current recording is recognized; nil when not recording.
+    @Published public private(set) var recognizesOnDevice: Bool? = nil
 
-    // MARK: - Private Speech Objects
-    private var speechRecognizer: SFSpeechRecognizer?
+    // MARK: - Speakers
+    @Published public private(set) var currentSpeakerId: Int = 1
+    @Published public private(set) var speakerNames: [Int: String] = [1: "화자 1", 2: "화자 2", 3: "화자 3"]
+    @Published public private(set) var pitchProfiles: [Int: SpeakerPitchProfile] = [
+        1: SpeakerPitchProfile(id: 1, averagePitchHz: 125),
+        2: SpeakerPitchProfile(id: 2, averagePitchHz: 215),
+        3: SpeakerPitchProfile(id: 3, averagePitchHz: 170)
+    ]
+    @Published public private(set) var currentLivePitchHz: Float = 0.0
+    @Published public var switchesSpeakerByPitch: Bool = true
+
+    // MARK: - Private
+    private static let serverRecognitionKey = "allows_server_recognition"
+    private static let commitPauseSeconds = 1.2
+
+    private weak var audioEngine: AudioWaveformEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var session = RecognitionSession()
+    private var restartPolicy = RestartPolicy()
     private let languageRecognizer = NLLanguageRecognizer()
-    private var languageHistory: [String] = []
     private var lastSpeechTime: Date = Date()
     private var silenceCheckTimer: Timer?
 
-    public var fullTranscript: String {
-        if segments.isEmpty {
-            return currentLiveText
-        }
-        let formattedSegments = segments.map { seg in
-            let pitchTag = seg.speakerPitchHz != nil ? " [\(Int(seg.speakerPitchHz!))Hz]" : ""
-            return "[\(seg.speakerName)\(pitchTag) • \(seg.detectedLanguage)] \(formatTimestamp(seg.timestamp)):\n\(seg.text)"
-        }.joined(separator: "\n\n")
-
-        if !currentLiveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let activeSpeaker = speakerNames[currentSpeakerId] ?? "화자 \(currentSpeakerId)"
-            return "\(formattedSegments)\n\n[\(activeSpeaker)] (말하는 중...): \(currentLiveText)"
-        }
-        return formattedSegments
-    }
-
     public init() {
-        self.authorizationStatus = SFSpeechRecognizer.authorizationStatus()
-        self.updateLanguageDisplay()
+        speechAuthorization = SFSpeechRecognizer.authorizationStatus()
+        microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
+        allowsServerRecognition = UserDefaults.standard.bool(forKey: Self.serverRecognitionKey)
+        updateLanguageDisplay()
     }
 
-    public func updateLanguageDisplay() {
-        if selectedLocale == .auto {
-            if detectedLanguageCode == nil || detectedLanguageCode == "auto" {
-                detectedLanguageDisplayName = "🌐 다국어 스마트 감지 활성"
-                detectedLanguageConfidence = 0.0
-            }
-        } else {
-            detectedLanguageCode = selectedLocale.rawValue
-            detectedLanguageDisplayName = "\(selectedLocale.displayName) (고정)"
-            detectedLanguageConfidence = 1.0
-        }
+    private func updateLanguageDisplay() {
+        detectedLanguageDisplayName = selectedLocale.displayName
     }
 
-    public func setLocale(_ newLocale: SupportedLocale, audioEngine: AudioWaveformEngine? = nil) {
+    public func setLocale(_ newLocale: SupportedLocale) {
         guard selectedLocale != newLocale else { return }
         selectedLocale = newLocale
-        languageHistory.removeAll()
-
-        if isTranscribing, let engine = audioEngine {
-            commitCurrentLiveText()
-            restartRecognition(audioEngine: engine)
+        updateLanguageDisplay()
+        if isTranscribing {
+            apply(session.close(expectingFinal: false))
+            restartRecognition()
         }
     }
 
     // MARK: - Permissions
-    public func requestPermissions() async -> Bool {
-        let currentSpeechStatus = SFSpeechRecognizer.authorizationStatus()
-        let speechGranted: Bool
-        if currentSpeechStatus == .authorized {
-            self.authorizationStatus = .authorized
-            speechGranted = true
-        } else {
-            speechGranted = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { status in
-                    Task { @MainActor in
-                        self.authorizationStatus = status
-                        continuation.resume(returning: status == .authorized)
-                    }
-                }
-            }
-        }
-
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let micGranted: Bool
-        if micStatus == .authorized {
-            micGranted = true
-        } else if #available(macOS 14.0, *) {
-            micGranted = await AVCaptureDevice.requestAccess(for: .audio)
-        } else {
-            micGranted = true
-        }
-
-        return speechGranted && micGranted
+    public func refreshAuthorization() {
+        speechAuthorization = SFSpeechRecognizer.authorizationStatus()
+        microphoneAuthorization = AVCaptureDevice.authorizationStatus(for: .audio)
     }
 
-    // MARK: - Start Transcription
-    public func startTranscription(audioEngine: AudioWaveformEngine) async throws {
-        guard !isTranscribing else { return }
-
-        if audioEngine.isRunning {
-            audioEngine.stop()
+    private func requestPermissions() async -> Bool {
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            _ = await Self.requestSpeechAuthorization()
         }
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        }
+        refreshAuthorization()
+        return speechAuthorization == .authorized && microphoneAuthorization == .authorized
+    }
 
-        let permitted = await requestPermissions()
-        guard permitted else {
-            errorMessage = "마이크 또는 음성 인식 권한이 필요합니다. 시스템 설정에서 권한을 확인해주세요."
+    /// Outside the main actor, because the system answers on a queue of its own.
+    private nonisolated static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+        }
+    }
+
+    // MARK: - Start
+    public func startTranscription(audioEngine: AudioWaveformEngine) async throws {
+        // Waiting for a permission can take minutes; a second click must not start a second recording.
+        guard !isTranscribing, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
+
+        guard await requestPermissions() else {
+            errorMessage = "마이크와 음성 인식 권한이 모두 필요합니다. 시스템 설정 > 개인정보 보호 및 보안에서 허용해 주세요."
             return
         }
 
-        updateLanguageDisplay()
-        try startRecognitionTask(audioEngine: audioEngine)
-        try audioEngine.start()
-        self.isTranscribing = true
-        self.errorMessage = nil
-        self.lastSpeechTime = Date()
+        audioEngine.stop()
+        self.audioEngine = audioEngine
+        errorMessage = nil
+        restartPolicy.reset()
+        lastSpeechTime = Date()
 
-        // Silence check timer for speaker diarization
+        audioEngine.onAcousticFeatures = { [weak self] in self?.processAcousticFeatures($0) }
+        audioEngine.onInterrupted = { [weak self] message in
+            self?.stopTranscription()
+            self?.errorMessage = message
+        }
+
+        do {
+            try startRecognitionTask()
+            try audioEngine.start()
+        } catch {
+            endRecognition(cancel: true)
+            detachAudioEngine()
+            throw error
+        }
+        isTranscribing = true
+
         silenceCheckTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                if self.isTranscribing && !self.currentLiveText.isEmpty {
-                    let elapsed = Date().timeIntervalSince(self.lastSpeechTime)
-                    // If speaker paused for > 1.2 seconds, commit segment and allow next speaker turn
-                    if elapsed > 1.2 {
-                        self.commitCurrentLiveText()
-                    }
-                }
-            }
+            MainActor.assumeIsolated { self?.commitAfterPause() }
         }
     }
 
-    private func startRecognitionTask(audioEngine: AudioWaveformEngine) throws {
-        let targetLocale = selectedLocale.locale
-        guard let recognizer = SFSpeechRecognizer(locale: targetLocale), recognizer.isAvailable else {
-            throw NSError(
-                domain: "SpeechTranscriptionService",
-                code: 404,
-                userInfo: [NSLocalizedDescriptionKey: "'\(selectedLocale.displayName)' 언어 음성 인식기를 초기화할 수 없습니다."]
-            )
+    private func startRecognitionTask() throws {
+        guard let recognizer = SFSpeechRecognizer(locale: selectedLocale.locale), recognizer.isAvailable else {
+            throw Self.error("'\(selectedLocale.displayName)' 음성 인식을 지금 사용할 수 없습니다.")
         }
-        self.speechRecognizer = recognizer
-
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        let onDevice = recognizer.supportsOnDeviceRecognition
+        guard onDevice || allowsServerRecognition else {
+            throw Self.error("이 Mac에서는 '\(selectedLocale.displayName)' 음성을 기기 안에서 인식할 수 없습니다. "
+                + "Apple 서버로 음성을 보내도 괜찮다면 설정에서 허용하세요.")
+        }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
-        self.recognitionRequest = request
+        request.requiresOnDeviceRecognition = onDevice
+        recognizesOnDevice = onDevice
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        let number = session.startTask()
+        recognitionRequest = request
+        recognitionTask = Self.recognize(request, with: recognizer) { [weak self] text, isFinal, failed in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                if let result = result {
-                    let transcribedString = result.bestTranscription.formattedString
-                    self.currentLiveText = transcribedString
-                    self.lastSpeechTime = Date()
-
-                    // Real-time language classification for live feedback
-                    let (langBadge, conf) = self.classifySegmentLanguage(text: transcribedString)
-                    if self.selectedLocale == .auto {
-                        self.detectedLanguageDisplayName = langBadge
-                        self.detectedLanguageConfidence = conf
-                    }
-
-                    if result.isFinal {
-                        self.commitCurrentLiveText()
-                    }
-                }
-
-                if let error = error {
-                    let nsError = error as NSError
-                    if nsError.domain != "kAFAssistantErrorDomain" || nsError.code != 216 {
-                        // ignore normal resets
-                    }
-                }
+                self?.handleResult(task: number, text: text, isFinal: isFinal, failed: failed)
             }
         }
+        audioEngine?.setRecognitionRequest(request)
+    }
 
-        // Acoustic Voice Feature Analysis (Pitch + Voice Activity + Diarization)
-        audioEngine.onAcousticFeatures = { [weak self] features in
-            Task { @MainActor [weak self] in
-                self?.processAcousticFeatures(features)
-            }
-        }
-
-        // Hook audio engine buffer tap with direct feed to Speech Recognizer (thread-safe, zero buffer delay)
-        audioEngine.onBufferReceived = { [weak self] buffer, _ in
-            self?.recognitionRequest?.append(buffer)
+    /// Outside the main actor: Speech may call the handler on any queue.
+    private nonisolated static func recognize(
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        with recognizer: SFSpeechRecognizer,
+        handler: @escaping @Sendable (_ text: String?, _ isFinal: Bool, _ failure: String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            handler(result?.bestTranscription.formattedString, result?.isFinal ?? false, error?.localizedDescription)
         }
     }
 
-    private func processAcousticFeatures(_ features: AcousticVoiceFeatures) {
-        guard isTranscribing else { return }
-
-        if features.pitchHz > 60.0 {
-            self.currentLivePitchHz = features.pitchHz
-
-            // Update current speaker's biometric pitch profile with running average
-            if var profile = biometricProfiles[currentSpeakerId] {
-                profile.averagePitchHz = (profile.averagePitchHz * 0.94) + (features.pitchHz * 0.06)
-                profile.sampleCount += 1
-                biometricProfiles[currentSpeakerId] = profile
-            }
-
-            // Biometric Acoustic Speaker Diarization:
-            // If speaker paused (> 0.75s) and new voice has distinct pitch, switch speaker turn automatically
-            let pauseDuration = Date().timeIntervalSince(lastSpeechTime)
-            if smartAcousticDiarization && pauseDuration > 0.75 && features.isVoiceActive {
-                var bestCandidate = currentSpeakerId
-                var closestDistance: Float = Float.infinity
-
-                for (spkId, profile) in biometricProfiles {
-                    let distance = abs(profile.averagePitchHz - features.pitchHz)
-                    if distance < closestDistance {
-                        closestDistance = distance
-                        bestCandidate = spkId
-                    }
-                }
-
-                // If closest candidate is different and has a confident pitch separation (> 28 Hz)
-                let currentSpeakerDistance = abs((biometricProfiles[currentSpeakerId]?.averagePitchHz ?? 0) - features.pitchHz)
-                if bestCandidate != currentSpeakerId && currentSpeakerDistance > 28.0 && closestDistance < 22.0 {
-                    commitCurrentLiveText()
-                    currentSpeakerId = bestCandidate
+    private func handleResult(task: Int, text: String?, isFinal: Bool, failed: String?) {
+        let isCurrent = task == session.currentTask
+        if let text {
+            apply(session.receive(task: task, text: text, isFinal: isFinal))
+            if isCurrent && !text.isEmpty {
+                lastSpeechTime = Date()
+                restartPolicy.reset()
+                if selectedLocale == .auto {
+                    detectedLanguageDisplayName = languageName(of: text)
                 }
             }
         }
+
+        guard isCurrent, isTranscribing, isFinal || failed != nil else { return }
+        // A task ends after about a minute, or with an error when nobody speaks. The recording goes
+        // on, so recognition has to go on as well, or the text would silently stop.
+        apply(session.close(expectingFinal: false))
+        if failed == nil || restartPolicy.shouldRestart(at: ProcessInfo.processInfo.systemUptime) {
+            restartRecognition()
+        } else {
+            stopTranscription()
+            errorMessage = "음성 인식이 계속 실패해 녹음을 멈췄습니다: \(failed ?? "")"
+        }
     }
 
-    private func restartRecognition(audioEngine: AudioWaveformEngine) {
+    private func restartRecognition() {
+        endRecognition(cancel: true)
+        do {
+            try startRecognitionTask()
+        } catch {
+            stopTranscription()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func endRecognition(cancel: Bool) {
+        audioEngine?.setRecognitionRequest(nil)
         recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
+        if cancel { recognitionTask?.cancel() }
         recognitionRequest = nil
         recognitionTask = nil
-
-        do {
-            try startRecognitionTask(audioEngine: audioEngine)
-        } catch {
-            self.errorMessage = "언어 전환 실패: \(error.localizedDescription)"
-        }
     }
 
-    // MARK: - Stop Transcription
-    public func stopTranscription(audioEngine: AudioWaveformEngine) {
-        guard isTranscribing else { return }
+    private func detachAudioEngine() {
+        audioEngine?.stop()
+        audioEngine?.onAcousticFeatures = nil
+        audioEngine?.onInterrupted = nil
+        audioEngine = nil
+        recognizesOnDevice = nil
+    }
 
+    private func commitAfterPause() {
+        guard isTranscribing, !session.liveText.isEmpty,
+              Date().timeIntervalSince(lastSpeechTime) > Self.commitPauseSeconds else { return }
+        finishTurn()
+    }
+
+    /// Commits the live text and continues with a new task, which starts with empty text.
+    private func finishTurn() {
+        guard !session.liveText.isEmpty else { return }
+        apply(session.close(expectingFinal: false))
+        if isTranscribing { restartRecognition() }
+    }
+
+    // MARK: - Stop
+    public func stopTranscription() {
+        guard isTranscribing else { return }
+        isTranscribing = false
         silenceCheckTimer?.invalidate()
         silenceCheckTimer = nil
 
-        audioEngine.stop()
-        audioEngine.onBufferReceived = nil
-        audioEngine.onAcousticFeatures = nil
-
-        recognitionRequest?.endAudio()
-        recognitionTask?.finish()
-
-        recognitionRequest = nil
-        recognitionTask = nil
-        isTranscribing = false
-        currentLivePitchHz = 0.0
-
-        commitCurrentLiveText()
-    }
-
-    public func clearTranscript() {
-        currentLiveText = ""
-        committedText = ""
-        segments.removeAll()
-        languageHistory.removeAll()
-        errorMessage = nil
+        // The text is kept at once; the recognizer may still correct it with its final result.
+        apply(session.close(expectingFinal: true))
+        endRecognition(cancel: false)
+        detachAudioEngine()
         currentLivePitchHz = 0.0
         updateLanguageDisplay()
     }
 
-    public func selectSpeaker(id: Int) {
-        if !currentLiveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            commitCurrentLiveText()
+    public func clearTranscript() {
+        session.clear()
+        segments.removeAll()
+        currentLiveText = ""
+        errorMessage = nil
+        if isTranscribing { restartRecognition() }
+    }
+
+    // MARK: - Speakers
+    private func processAcousticFeatures(_ features: AcousticVoiceFeatures) {
+        guard isTranscribing, features.pitchHz > 60.0 else { return }
+        currentLivePitchHz = features.pitchHz
+        guard features.isVoiceActive else { return }
+
+        // Decide who speaks before the pitch is added to that speaker's average.
+        if switchesSpeakerByPitch,
+           let next = PitchSpeakerMatcher.nextSpeaker(
+               current: currentSpeakerId,
+               averagePitchHz: pitchProfiles.mapValues(\.averagePitchHz),
+               pitchHz: features.pitchHz,
+               pauseSeconds: Date().timeIntervalSince(lastSpeechTime)
+           ) {
+            finishTurn()
+            currentSpeakerId = next
         }
+        if var profile = pitchProfiles[currentSpeakerId] {
+            profile.averagePitchHz = profile.averagePitchHz * 0.94 + features.pitchHz * 0.06
+            profile.sampleCount += 1
+            pitchProfiles[currentSpeakerId] = profile
+        }
+    }
+
+    public func selectSpeaker(id: Int) {
+        guard id != currentSpeakerId else { return }
+        finishTurn()
         currentSpeakerId = id
     }
 
     public func renameSpeaker(id: Int, newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            speakerNames[id] = trimmed
-            if var profile = biometricProfiles[id] {
-                profile.name = trimmed
-                biometricProfiles[id] = profile
+        if !trimmed.isEmpty { speakerNames[id] = TranscriptFormat.cleanName(trimmed) }
+    }
+
+    // MARK: - Segments
+    private func apply(_ changes: [RecognitionSession.Change]) {
+        for change in changes {
+            switch change {
+            case .commit(let id, let text):
+                let profile = pitchProfiles[currentSpeakerId]
+                segments.append(TranscriptionSegment(
+                    id: id,
+                    text: text,
+                    speakerId: currentSpeakerId,
+                    speakerName: speakerNames[currentSpeakerId] ?? "화자 \(currentSpeakerId)",
+                    detectedLanguage: languageName(of: text),
+                    // Only a measured pitch; the starting values are not a measurement.
+                    speakerPitchHz: (profile?.sampleCount ?? 0) > 0 ? profile?.averagePitchHz : nil
+                ))
+            case .replace(let id, let text):
+                if let index = segments.firstIndex(where: { $0.id == id }) {
+                    segments[index].text = text
+                }
             }
         }
+        currentLiveText = session.liveText
     }
 
-    private func commitCurrentLiveText() {
-        let trimmed = currentLiveText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        let speakerName = speakerNames[currentSpeakerId] ?? "화자 \(currentSpeakerId)"
-        let (langBadge, _) = classifySegmentLanguage(text: trimmed)
-        let pitch = currentLivePitchHz > 60 ? currentLivePitchHz : biometricProfiles[currentSpeakerId]?.averagePitchHz
-
-        let segment = TranscriptionSegment(
-            timestamp: Date(),
-            text: trimmed,
-            speakerId: currentSpeakerId,
-            speakerName: speakerName,
-            detectedLanguage: langBadge,
-            speakerPitchHz: pitch,
-            acousticLabel: biometricProfiles[currentSpeakerId]?.pitchDescription
-        )
-        segments.append(segment)
-        currentLiveText = ""
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "SpeechTranscriptionService", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    // MARK: - State-of-the-Art Language Input Distinction
-    public func classifySegmentLanguage(text: String) -> (displayName: String, confidence: Double) {
+    // MARK: - Language label
+    /// Names the language of a text by its script, and for Latin letters by `NLLanguageRecognizer`.
+    private func languageName(of text: String) -> String {
         var hangulCount = 0
         var latinCount = 0
         var kanaCount = 0
@@ -448,22 +393,22 @@ public final class SpeechTranscriptionService: ObservableObject {
         }
 
         let total = hangulCount + latinCount + kanaCount + cjkCount
-        guard total > 0 else { return ("🇰🇷 한국어", 1.0) }
+        guard total > 0 else { return "언어 미상" }
 
         if kanaCount > 0 {
-            return ("🇯🇵 日本語", 0.95)
+            return "日本語"
         }
         if cjkCount >= 2 && hangulCount == 0 && latinCount == 0 {
-            return ("🇨🇳 中文", 0.90)
+            return "中文"
         }
 
         // Bilingual / Code-switching check (Korean + English technical terms mixed)
         if hangulCount >= 2 && latinCount >= 2 {
-            return ("🇰🇷 한/영 혼용 (Bilingual)", 0.99)
+            return "한국어/영어 혼용"
         }
 
         if hangulCount >= 1 {
-            return ("🇰🇷 한국어", 0.98)
+            return "한국어"
         }
 
         if latinCount >= 3 {
@@ -471,35 +416,29 @@ public final class SpeechTranscriptionService: ObservableObject {
             languageRecognizer.processString(text)
             if let dominant = languageRecognizer.dominantLanguage {
                 let code = dominant.rawValue
-                return (localizedLanguageName(for: code), 0.90)
+                return localizedLanguageName(for: code)
             }
-            return ("🇺🇸 English", 0.90)
+            return "English"
         }
 
-        return ("🇰🇷 한국어", 0.90)
+        return "한국어"
     }
 
     private func localizedLanguageName(for code: String) -> String {
         switch code {
-        case "ko": return "🇰🇷 한국어"
-        case "en": return "🇺🇸 English"
-        case "ja": return "🇯🇵 日本語"
-        case "zh", "zh-Hans", "zh-Hant": return "🇨🇳 中文"
-        case "es": return "🇪🇸 Español"
-        case "fr": return "🇫🇷 Français"
-        case "de": return "🇩🇪 Deutsch"
-        case "it": return "🇮🇹 Italiano"
-        case "ru": return "🇷🇺 Русский"
+        case "ko": return "한국어"
+        case "en": return "English"
+        case "ja": return "日本語"
+        case "zh", "zh-Hans", "zh-Hant": return "中文"
+        case "es": return "Español"
+        case "fr": return "Français"
+        case "de": return "Deutsch"
+        case "it": return "Italiano"
+        case "ru": return "Русский"
         default:
             let locale = Locale(identifier: code)
             let name = locale.localizedString(forIdentifier: code) ?? code
-            return "🌐 \(name)"
+            return "\(name)"
         }
-    }
-
-    private func formatTimestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "mm:ss"
-        return formatter.string(from: date)
     }
 }

@@ -1,30 +1,28 @@
 # ShakeAndSound
 
-A high-performance native macOS workstation and DSP library uniting physical multi-modal chassis seismometry, 3-axis gravity-isolated motion kinematics, procedural polyphonic audio synthesis, RIFF/WAVE PCM encoding, beat/tempo synchronization, real-time acoustic sound classification, bilingual speech transcription with voice biometric diarization, and structured transcript summarization.
+A native macOS app and Swift library for sound and motion signals. The app transcribes speech, shows level, spectrum and pitch of the microphone, names sounds, summarizes transcripts and draws input activity as a seismogram. The library and its command-line tool analyze motion traces, synthesize and analyze audio, read and write WAV files and estimate tempo.
 
-Built entirely with native Apple frameworks including SwiftUI, AVFoundation, Accelerate (vDSP), SoundAnalysis, Speech, and NaturalLanguage.
+It uses only Apple frameworks: SwiftUI, AVFoundation, Accelerate (vDSP), SoundAnalysis, Speech and NaturalLanguage.
 
----
+## What it does and does not do
 
-## Architecture Overview
+- **Seismograph:** Macs offer no public accelerometer interface, so the app does not measure vibration. It turns key presses, pointer movement and window moves inside the app, and the microphone level during a recording, into impulses with fixed weights and runs them through an STA/LTA trigger. The values are relative, not milligravity. Only the fact that a key was pressed is used, never which one.
+- **Motion library:** `MotionKinematicsEngine` works on real 3-axis acceleration samples in mg, if you have them from another source. The CLI generates its own test traces.
+- **Speakers:** up to three speakers are told apart by average pitch alone. People with a similar pitch are not separated, and nobody is identified. You can pick the speaker by hand.
+- **Noise notice:** coughs, sneezes, typing, applause and similar sounds are pointed out. They are not removed from the audio or the transcript.
+- **Haptics:** the library computes haptic intensity and sharpness frames; it does not play them.
 
-```
-+---------------------------------------------------------------------------------------------------+
-|                                   ShakeAndSound v0.3.0 Platform                                   |
-+---------------------------------+---------------------------------+-------------------------------+
-|       Physical Seismometry      |       Acoustic DSP Studio       |      Audio Intelligence       |
-+---------------------------------+---------------------------------+-------------------------------+
-| - Chassis Acoustic Micro-Tap    | - AVAudioEngine 48kHz Pipeline  | - SoundAnalysis Classifier    |
-| - Gravity Isolation (LP/HP IIR) | - vDSP FFT & 16-Band Spectrum   | - Speech Transcription        |
-| - 3-Axis Jerk & Arias Intensity | - Parabolic F0 Pitch Tracking   | - Voice Biometric Diarization |
-| - Shake Pattern Classification  | - Polyphonic Synth & WAV Codec  | - Tempo Sync & Haptic Curves  |
-| - STA/LTA Triggering Algorithm  | - Cybernetic Glass Visualizers  | - Cloud & On-Device Summaries |
-+---------------------------------+---------------------------------+-------------------------------+
-```
+## Privacy
 
-ShakeAndSound operates across two synchronized sensing domains plus a headless DSP command-line verification harness:
-1. **Physical Kinetic & Structural Sensing ("Shake Seismo"):** Evaluates structural vibrations, impacts, and physical tampering by fusing low-latency microphonic chassis acoustics with hardware keystroke dynamics, trackpad hover velocity, window kinematics, low-pass/high-pass gravity isolation, and shake pattern recognition into a calibrated seismogram.
-2. **Acoustic & Audio Intelligence ("Sound Studio"):** Captures multi-channel microphone input or procedural synthesized waveforms to perform real-time spectral analysis, noise/cough filtering, bilingual speech-to-text recognition, biometric speaker diarization, tempo/haptic curve synthesis, and conversation summarization.
+| Data | Where it goes |
+| :--- | :--- |
+| Speech | Recognized on this Mac. A language without on-device recognition is refused unless you allow Apple's servers in Settings; then its audio is sent to Apple. |
+| Transcript | Kept in memory until you save it to a file. The app asks before clearing it and before quitting. |
+| Summary, default engine | Made on this Mac. |
+| Summary with Gemini | Only if you choose it: the whole transcript is sent to Google. |
+| Gemini API key | Stored unencrypted in the app's preferences and sent to Google in a request header. |
+
+Audio is never written to disk.
 
 ---
 
@@ -44,14 +42,14 @@ ShakeAndSound operates across two synchronized sensing domains plus a headless D
 - **Hostile-Input Hardening:** Guards against `NaN`, `+/-Infinity`, extreme outliers ($\pm 50,000\text{ mg}$), and invalid time steps.
 
 ### 2. Procedural Polyphonic Audio Synthesis & RIFF/WAVE Codec (`ProceduralAudioSynthesizer`, `WAVCodec`)
-- **Polyphonic Waveform Synthesis:** Generates phase-continuous multi-voice audio across `sine`, `triangle`, `sawtooth`, `square`, `white_noise`, and `seismic_fm` oscillators with linear chirp sweeps, ADSR envelopes, and soft-knee `tanh` limiting.
-- **Seismic Sonification:** Converts seismic acceleration and STA/LTA traces directly into frequency-modulated polyphonic audio buffers (`sonifySeismicTrace` and `SeismographService.exportRecentSeismicSonificationWAV`).
-- **Parabolic Autocorrelation Pitch Detection:** Enhances `vDSP` autocorrelation $F_0$ estimation with parabolic lag interpolation for sub-sample frequency precision across offline and streaming PCM buffers.
-- **Standards-Compliant RIFF/WAVE Codec:** Encodes and decodes 16-bit Little-Endian Linear PCM (and decodes 32-bit IEEE Float) `.wav` containers with full chunk header validation.
+- **Polyphonic Waveform Synthesis:** Generates phase-continuous multi-voice audio across `sine`, `triangle`, `sawtooth`, `square`, `white_noise`, and `seismic_fm` oscillators with linear chirp sweeps, ADSR envelopes, and a `tanh` limiter above 0.9.
+- **Seismic Sonification:** Converts seismic acceleration and STA/LTA traces directly into frequency-modulated audio buffers (`sonifySeismicTrace` and `SeismographService.exportRecentSeismicSonificationWAV`).
+- **Parabolic Autocorrelation Pitch Detection:** Estimates the fundamental frequency between 65 Hz and 1 kHz by normalized autocorrelation with parabolic interpolation. Tones outside this range are reported as "no pitch".
+- **RIFF/WAVE Codec:** Encodes 16-bit PCM and decodes 16-bit PCM and 32-bit float. Other formats, such as 24-bit or `WAVE_FORMAT_EXTENSIBLE`, are rejected with an error.
 
 ### 3. Beat/Tempo Synchronization & Adaptive Haptic/Audio Curves (`TempoHapticCurveEngine`)
 - **Onset Flux & BPM Estimator:** Extracts half-wave rectified energy flux, picks peaks via adaptive local thresholds with refractory debouncing, and clusters octave-folded inter-onset intervals to estimate tempo (`40..220 BPM`) and beat phase.
-- **Transfer Curves & Dynamic Compression:** Evaluates strictly bounded `[0.0, 1.0]` response curves (`linear`, `exponential`, `logarithmic`, `sCurveSigmoid`, and IEC 61672 A-weighted `equalLoudnessContour`) alongside an attack/release dB-domain dynamic compressor to produce beat-accented `HapticTransientFrame` sequences.
+- **Transfer Curves & Dynamic Compression:** Evaluates strictly bounded `[0.0, 1.0]` response curves (`linear`, `exponential`, `logarithmic`, `sCurveSigmoid`, and `equalLoudnessContour`, whose exponent follows the IEC 61672 A-weighting formula) alongside an attack/release dB-domain dynamic compressor to produce beat-accented `HapticTransientFrame` sequences.
 
 ### 4. Headless CLI & JSON Benchmark Harness (`shakeandsound-cli`)
 Run deterministic kinematics simulations, procedural audio synthesis, WAV file generation, tempo/haptic curve evaluation, and subsystem throughput benchmarks from the terminal:
@@ -63,7 +61,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run shakeandsound
 # Run 3-axis gravity isolation and shake pattern recognition (JSON output)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run shakeandsound-cli analyze-motion --pattern double-tap --json
 
-# Synthesize a 330 Hz waveform, verify vDSP F0 pitch recovery, and export 16-bit PCM WAV
+# Synthesize a 330 Hz tone, measure its pitch and write a 16-bit WAV (an existing file needs --force)
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run shakeandsound-cli synth --waveform sine --freq 330 --duration 0.15 --output /tmp/tone330.wav --json
 
 # Estimate tempo and evaluate adaptive sigmoid haptic response curves at 128 BPM
@@ -77,24 +75,14 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run shakeandsound
 
 ## Core Subsystems
 
-### 1. Multi-Modal Physical Seismograph (`SeismographService`)
-- **Sensor Fusion:** Synthesizes low-frequency acoustic vibrations transmitted through the Mac chassis with hardware keystroke events, trackpad hover vectors, and window drag kinematics.
-- **PGA & STA/LTA Trigger Detection:** Calculates real-time Peak Ground Acceleration (PGA) in milligravity ($mg$) and Short-Term Average to Long-Term Average ($STA/LTA$) energy ratios alongside `MotionKinematicsEngine` pattern classification.
-- **Helicorder Canvas:** Renders a continuous, real-time seismogram canvas with adjustable sensitivity and persistent state retention across application tab transitions.
-
-### 2. High-Performance Digital Signal Processing (`AudioWaveformEngine`)
-- **Buffer Stream Pipeline:** Direct tapping of hardware input nodes providing 1024-sample PCM buffers at native sample rates (44.1 kHz / 48 kHz), plus offline buffer analysis via `AudioWaveformEngine.analyzeSamples`.
-- **Spectral & Pitch Analysis:** Uses `vDSP` RMS calculation, 16-band energy decomposition, spectral centroid estimation, and autocorrelation $F_0$ pitch tracking with Voice Activity Detection (VAD).
-
-### 3. Sound Classification & Artifact Suppression (`AudioClassifierService`)
-- **SoundAnalysis Integration:** Utilizes Apple's `SNAudioStreamAnalyzer` to classify environmental audio streams in real time and flag non-speech artifacts (coughing, throat clearing, sneezing, keyboard typing, ambient clatter).
-
-### 4. Bilingual Transcription & Voice Biometric Diarization (`SpeechTranscriptionService`)
-- **Zero-Delay Speech Recognition:** Streams raw PCM buffers directly into `SFSpeechRecognizer` for continuous Korean, English, and multilingual speech recognition.
-- **Voice Biometric Diarization:** Differentiates speakers by tracking vocal fundamental pitch ($F_0$ in Hz) and acoustic profiles across conversation turns.
-
-### 5. Multi-Engine Summarization (`SummarizationService`)
-- **Cloud & On-Device Summarization:** Supports cloud transcript structuring via the Google Gemini REST endpoint (`gemini-flash-lite-latest` / `gemini-flash-latest`) as well as zero-network on-device extractive summarization powered by Apple's `NaturalLanguage` framework (`NLTagger`, sentiment scoring, lexical keyword ranking).
+- **`SpeechTranscriptionService`:** live transcription with `SFSpeechRecognizer` in Korean, English, Japanese, Chinese, Spanish, French or German. Each recording uses one language. A turn is committed after a pause of 1.2 s; recognition is restarted when a task ends, so a long recording keeps being transcribed.
+- **`AudioWaveformEngine`:** takes the microphone buffers and analyzes them on a queue of its own: RMS level, 16-band spectrum, centroid in Hz and pitch.
+- **`SpectrumAnalyzer`:** Hann-windowed 2048-point FFT, averaged over the signal, in 16 logarithmic bands from 50 Hz to 16 kHz. The band levels are calibrated in dBFS.
+- **`AudioClassifierService`:** Apple's built-in sound classifier, which looks at windows of three seconds.
+- **`LocalSummarizer`:** picks up to three existing sentences, lists excerpts per speaker and frequent words. It writes no new text. Mood is only given for languages with a macOS sentiment model, which excludes Korean.
+- **`GeminiRequest`:** request and answer handling for `gemini-flash-lite-latest` and `gemini-flash-latest`.
+- **`SeismographService`:** the input activity trace described above.
+- **Visualizers:** "Cyber Spectrum" shows the measured bands. "Jarvis Wave" and "Siri Hologram" are animations that follow the level.
 
 ---
 
@@ -102,30 +90,15 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift run shakeandsound
 
 ```
 ShakeAndSound/
-├── Package.swift                             # SwiftPM manifest for ShakeAndSoundCore, CLI, and Tests
-├── CHANGELOG.md                              # Release history and version notes
-├── ShakeAndSound.xcodeproj                   # Xcode macOS application project configuration
+├── Package.swift                  # ShakeAndSoundCore, CLI and tests
+├── ShakeAndSound.xcodeproj        # macOS app
 ├── ShakeAndSound/
-│   ├── MyApp.swift                           # macOS application entry point
-│   ├── ContentView.swift                     # Main sidebar and studio interface
-│   ├── SeismoView.swift                      # Seismograph and helicorder canvas
-│   ├── SeismographService.swift              # Multi-modal physical shake detection service
-│   ├── MotionKinematicsEngine.swift          # Gravity isolation, 3-axis kinematics, pattern classifier
-│   ├── SoundVisualizerView.swift             # Waveform and spectrum visualizer views
-│   ├── AudioWaveformEngine.swift             # Audio capture, vDSP spectrum, pitch tracking
-│   ├── ProceduralAudioSynthesizer.swift      # Polyphonic audio synth, seismic sonification, WAVCodec
-│   ├── TempoHapticCurveEngine.swift          # Onset BPM estimator, response curves, dynamic compressor
-│   ├── ShakeAndSoundTelemetry.swift          # Version metadata and DSP benchmark verification suite
-│   ├── AudioClassifierService.swift          # SoundAnalysis classifier and noise filter
-│   ├── SpeechTranscriptionService.swift      # SFSpeechRecognizer and speaker diarization
-│   ├── SummarizationService.swift            # Cloud and on-device transcript summarization
-│   └── Assets.xcassets/                      # App icons, visual assets, and color sets
-├── Sources/
-│   └── ShakeAndSoundCLI/
-│       └── main.swift                        # Headless CLI verification and JSON benchmark runner
-└── Tests/
-    └── ShakeAndSoundTests/
-        └── ShakeAndSoundTests.swift          # Automated unit, property, and hostile-input test suite
+│   ├── MotionKinematicsEngine.swift, ProceduralAudioSynthesizer.swift, SpectrumAnalyzer.swift,
+│   │   TempoHapticCurveEngine.swift, TranscriptModel.swift, LocalSummarizer.swift,
+│   │   GeminiRequest.swift, ShakeAndSoundTelemetry.swift       # library, also used by the app
+│   └── the remaining files                                    # app only
+├── Sources/ShakeAndSoundCLI/      # shakeandsound-cli
+└── Tests/ShakeAndSoundTests/
 ```
 
 ---
@@ -149,11 +122,14 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
 
 ---
 
+The app target requires macOS 26.7.1 or later, the package macOS 14 or later. For Gemini summaries, enter a key in Settings or set `GEMINI_API_KEY` in the environment; do not put a key into the app bundle.
+
+---
+
 ## System Permissions
 
-To enable live hardware sensing in the macOS application, macOS requires user authorization for:
-- **Microphone Access (`NSMicrophoneUsageDescription`):** Required for real-time acoustic signal processing, sound classification, and physical chassis micro-vibration analysis.
-- **Speech Recognition (`NSSpeechRecognitionUsageDescription`):** Required for streaming speech-to-text transcription.
+- **Microphone:** level, spectrum and pitch, sound classification, transcription and telling speakers apart, from the moment you start a recording until you stop it.
+- **Speech Recognition:** transcription, on this Mac unless you allow Apple's servers in Settings.
 
 ---
 
