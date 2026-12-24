@@ -2,7 +2,7 @@
 
 All notable changes to `ShakeAndSound` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-24
 
 ### Security and privacy
 - The Xcode project copied `ShakeAndSound/Resources/.env`, and with it a Gemini API key, into every built app. The file is now excluded and the bundle is no longer searched for a key. Enter the key once in Settings or set `GEMINI_API_KEY`.
