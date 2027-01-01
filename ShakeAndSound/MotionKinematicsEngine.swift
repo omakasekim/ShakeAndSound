@@ -165,8 +165,20 @@ nonisolated public struct MotionKinematicsEngine: Sendable {
     private var window: [WindowEntry] = []
 
     public init(config: MotionKinematicConfig = MotionKinematicConfig()) {
-        self.config = config
-        self.gravityEstimateMg = config.initialGravityMg
+        // Stored properties can be changed after the config was made, and decoding sets them directly.
+        // Going through the initializer once more puts every value back into its range.
+        self.config = MotionKinematicConfig(
+            gravityCutoffHz: config.gravityCutoffHz,
+            highPassCutoffHz: config.highPassCutoffHz,
+            staAlpha: config.staAlpha,
+            ltaAlpha: config.ltaAlpha,
+            triggerRatioThreshold: config.triggerRatioThreshold,
+            pgaTriggerThresholdMg: config.pgaTriggerThresholdMg,
+            maxAccelerationClampMg: config.maxAccelerationClampMg,
+            windowCapacity: config.windowCapacity,
+            initialGravityMg: config.initialGravityMg
+        )
+        self.gravityEstimateMg = self.config.initialGravityMg
     }
 
     public mutating func reset(initialGravityMg: Vector3D? = nil) {
@@ -197,6 +209,12 @@ nonisolated public struct MotionKinematicsEngine: Sendable {
     public mutating func ingest(rawAccelerationMg: Vector3D, dt: Double = 0.04) -> MotionKinematicFrame {
         let safeDt = (dt.isFinite && dt >= 0.0005 && dt <= 2.0) ? dt : 0.04
         let raw = rawAccelerationMg.sanitized(limit: config.maxAccelerationClampMg)
+
+        // An accelerometer at rest reads 1 g. Without a known start value the filter would take that
+        // for a strong shake until it has settled, so a first sample of about 1 g counts as gravity.
+        if sampleIndex == 0, config.initialGravityMg == .zero, gravityEstimateMg == .zero, (700.0...1_300.0).contains(raw.magnitude) {
+            gravityEstimateMg = raw
+        }
 
         // 1. Low-pass IIR filter to isolate static/slow-varying gravity vector
         let twoPiFcDt = 2.0 * Double.pi * config.gravityCutoffHz * safeDt

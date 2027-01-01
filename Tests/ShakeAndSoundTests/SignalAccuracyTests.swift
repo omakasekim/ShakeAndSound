@@ -65,6 +65,15 @@ struct SignalAccuracyTests {
         #expect(spectrum.centroidHz.isFinite)
     }
 
+    @Test("The end of a buffer counts as well", arguments: [2_600, 3_071, 4_800])
+    func spectrumCoversTheWholeBuffer(count: Int) {
+        // Silence, then a 3 kHz tone in the last 500 samples.
+        let samples = (0..<count).map { $0 < count - 500 ? Float(0) : Float(sin(2 * Double.pi * 3_000 * Double($0) / 48_000)) }
+        let spectrum = SpectrumAnalyzer.analyze(samples: samples, sampleRate: 48_000)
+        #expect(abs(spectrum.centroidHz - 3_000) < 200)
+        #expect((spectrum.bands.max() ?? 0) > 0.4)
+    }
+
     @Test("The limiter has no jump and never turns a louder sample into a quieter one")
     func limiterIsContinuous() {
         // One second of a rising ramp, produced with a square wave of growing gain.
@@ -109,6 +118,29 @@ struct SignalAccuracyTests {
             var engine = MotionKinematicsEngine(config: MotionKinematicConfig(initialGravityMg: gravity))
             #expect(engine.analyzeTrace(samples: trace).dominantPattern == pattern)
         }
+    }
+
+    @Test("An accelerometer at rest is idle without a given gravity", arguments: [
+        Vector3D(x: 0, y: 0, z: 980), Vector3D(x: 110, y: -75, z: 980), Vector3D(x: -1_000, y: 0, z: 0)
+    ])
+    func restWithoutKnownGravity(gravity: Vector3D) {
+        var engine = MotionKinematicsEngine()
+        let rest = engine.analyzeTrace(samples: Array(repeating: gravity, count: 100))
+        #expect(rest.dominantPattern == .idle)
+        #expect(rest.triggeredSampleCount == 0)
+        #expect(rest.peakDynamicPGA < 0.001)
+
+        // The same after a reset, and a shake is still found.
+        engine.reset()
+        let shake = ShakeAndSoundBenchmarkSuite.generateSyntheticMotionTrace(
+            pattern: .rhythmicLateralShake, sampleCount: 64, gravityVectorMg: gravity)
+        #expect(engine.analyzeTrace(samples: shake).dominantPattern == .rhythmicLateralShake)
+    }
+
+    @Test("Samples that already lack gravity are not changed")
+    func linearSamplesKeepTheirFirstValue() {
+        var engine = MotionKinematicsEngine()
+        #expect(engine.ingest(rawX: 40, rawY: 0, rawZ: 0).dynamicMagnitudeMg > 25)
     }
 
     @Test("A-weighting matches the table of IEC 61672", arguments: [(100.0, -19.1), (250, -8.6), (1_000, 0.0), (2_500, 1.3), (8_000, -1.1)])

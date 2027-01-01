@@ -31,6 +31,26 @@ struct HostileSampleRateTests {
         }
     }
 
+    @Test("Tempo functions survive finite but absurd frame rates", arguments: [1e19, 1e300])
+    func tempoAbsurdFrameRates(rate: Double) {
+        let envelope = (0..<64).map { $0 % 8 == 0 ? 1.0 : 0.0 }
+        #expect(TempoHapticCurveEngine.estimateTempo(energyEnvelope: envelope, frameRateHz: rate).estimatedBPM == 0.0)
+        #expect(TempoHapticCurveEngine.generateSynchronizedHapticFrames(energyEnvelope: envelope, frameRateHz: rate).frames.count == 64)
+        #expect(TempoHapticCurveEngine.generateRhythmicEnvelope(bpm: 120, frameRateHz: rate).isEmpty)
+    }
+
+    @Test("A motion config with values out of range does not stop the app", arguments: [-5, 0, Int.max])
+    func motionConfigOutOfRange(capacity: Int) {
+        var config = MotionKinematicConfig()
+        config.windowCapacity = capacity
+        config.maxAccelerationClampMg = .nan
+        var engine = MotionKinematicsEngine(config: config)
+        #expect((8...512).contains(engine.config.windowCapacity))
+        for _ in 0..<20 {
+            #expect(engine.ingest(rawX: 1, rawY: 2, rawZ: 3).dynamicMagnitudeMg.isFinite)
+        }
+    }
+
     @Test("Full-scale negative PCM16 decodes inside [-1, 1]")
     func pcm16NegativeFullScaleStaysInRange() throws {
         var wav = try WAVCodec.encodePCM16WAV(samples: [0.0, 0.0], sampleRate: 48_000)

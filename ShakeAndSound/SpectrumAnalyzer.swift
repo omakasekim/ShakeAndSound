@@ -4,7 +4,8 @@ import Accelerate
 /// FFT-based spectrum: 16 logarithmically spaced bands and the spectral centroid in Hz.
 ///
 /// The signal is cut into Hann-windowed segments of up to 2048 samples with 50 % overlap and the
-/// power spectra are averaged (Welch's method). Signals shorter than one segment are zero-padded.
+/// power spectra are averaged (Welch's method). The last segment ends with the signal. Signals
+/// shorter than one segment are zero-padded.
 nonisolated public enum SpectrumAnalyzer {
     public static let bandCount = 16
     public static let lowestBandEdgeHz = 50.0
@@ -52,9 +53,10 @@ nonisolated public enum SpectrumAnalyzer {
         var real = [Float](repeating: 0.0, count: half)
         var imaginary = [Float](repeating: 0.0, count: half)
         var windowEnergy = 0.0
-        var start = 0
+        var starts = Array(stride(from: 0, through: max(0, samples.count - n), by: hop))
+        if let last = starts.last, last + n < samples.count { starts.append(samples.count - n) }
 
-        repeat {
+        for start in starts {
             let available = min(n, samples.count - start)
             // A short signal gets a window of its own length, so that its middle has full weight.
             for i in 0..<n {
@@ -80,8 +82,7 @@ nonisolated public enum SpectrumAnalyzer {
                     }
                 }
             }
-            start += hop
-        } while start + n <= samples.count
+        }
 
         guard windowEnergy > 0.0 else { return .silent }
         // vDSP scales the forward transform by 2; the one-sided spectrum counts every bin twice.

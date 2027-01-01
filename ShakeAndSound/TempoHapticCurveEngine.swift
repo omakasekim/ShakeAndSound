@@ -62,6 +62,9 @@ nonisolated public struct TempoEstimateResult: Codable, Equatable, Sendable {
 }
 
 nonisolated public enum TempoHapticCurveEngine {
+    /// As high as any audio sample rate. Beyond it, frame numbers would not fit into an integer.
+    private static let maximumFrameRateHz = 384_000.0
+
     public static func evaluateCurve(_ kind: ResponseCurveKind, input: Double) -> Double {
         guard input.isFinite else { return 0.0 }
         let x = min(1.0, max(0.0, input))
@@ -174,7 +177,7 @@ nonisolated public enum TempoHapticCurveEngine {
         maxBPM: Double = 220.0
     ) -> TempoEstimateResult {
         guard energyEnvelope.count >= 8,
-              frameRateHz.isFinite, frameRateHz >= 4.0,
+              frameRateHz.isFinite, frameRateHz >= 4.0, frameRateHz <= maximumFrameRateHz,
               minBPM.isFinite, maxBPM.isFinite,
               minBPM >= 20.0, maxBPM > minBPM else {
             return TempoEstimateResult(
@@ -376,7 +379,7 @@ nonisolated public enum TempoHapticCurveEngine {
     ) -> [Double] {
         guard bpm.isFinite, bpm >= 30.0, bpm <= 240.0,
               durationSeconds.isFinite, durationSeconds > 0.2,
-              frameRateHz.isFinite, frameRateHz >= 10.0 else {
+              frameRateHz.isFinite, frameRateHz >= 10.0, frameRateHz <= maximumFrameRateHz else {
             return []
         }
 
