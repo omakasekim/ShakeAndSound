@@ -2,6 +2,14 @@
 
 All notable changes to `ShakeAndSound` are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+### Fixed
+- `MotionKinematicsEngine` reported an accelerometer at rest as a strong shake unless the direction of gravity was given: the 1 g that it always reads counted as motion at first. A first sample of about 1 g is now taken as gravity. Samples without gravity, as the seismograph uses them, are treated as before.
+- The spectrum left out the end of a buffer, up to 1,023 samples. A sound that was only there did not show up.
+- `estimateTempo`, `generateSynchronizedHapticFrames` and `generateRhythmicEnvelope` crashed with absurdly high frame rates.
+- A `MotionKinematicConfig` that was changed after it was made, or read from a file, could hold values out of range; a negative `windowCapacity` crashed the engine.
+
 ## [0.4.0] - 2026-12-24
 
 ### Security and privacy
